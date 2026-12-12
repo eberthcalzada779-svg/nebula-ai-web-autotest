@@ -1,0 +1,47 @@
+# === 隐私数据、密钥与运行时状态（严禁提交至公网仓库） ===
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+
+# === 测试产物、大体积导出包与用户只读上传文档 ===
+backend/artifacts/
+backend/generated_tests/
+backend/uploads_readonly/
+*.zip
+
+# === Python 缓存与虚拟环境 ===
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# === Node.js 与前端构建产物 ===
+frontend/node_modules/
+frontend/dist/
+frontend/.tmp-build/
+npm-debug.log*
+
+# === 个人内部工作日志、毕设原稿与临时分析文件 ===
+项目日志/
+docs/
+.agent/
+.obsidian/
+.tmp_analysis/
+analysis_data.json
+analyze_test_results*.py
+extract_errors.py
+ShopXO Web自动化测试_错误分析与修复建议报告_v1.0.md
+未命名.base
+
+# === 操作系统临时文件 ===
+.DS_Store
+Thumbs.db
+desktop.ini

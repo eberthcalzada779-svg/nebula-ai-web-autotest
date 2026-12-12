@@ -1,0 +1,27 @@
+# 非商业开源许可声明 / Noncommercial License Notice
+
+Copyright (c) 2026 eberthcalzada779-svg. All rights reserved.
+
+## 适用许可协议 / Applicable License
+
+本项目源码采用 **PolyForm Noncommercial License 1.0.0**（非商业开源许可协议）发布。完整标准协议文本请参阅官方页面：
+- https://polyformproject.org/licenses/noncommercial/1.0.0/
+
+## 核心约束（中文摘要）
+
+1. **允许范围（仅限非商业用途）**：
+   - 任何个人、高校师生或非营利研究机构可免费浏览、下载、运行、学习、修改并在遵循本声明的前提下非商业分享本项目源代码，用于个人学习、技术研究、教学演示与毕业设计交流。
+2. **严禁商业行为（Strictly Noncommercial）**：
+   - **未经项目原作者书面明确授权，严禁任何个人、企业、培训机构或商业组织将本项目代码、架构设计、文档或衍生版本用于任何直接或间接的商业用途与盈利行为**（包括但不限于：商业产品集成、SaaS 收费服务、付费课程/培训捆绑销售、代做/转卖毕业设计或源码倒卖等）。
+3. **保留署名与原许可声明**：
+   - 任何基于本项目的非商业转载、二次开发或学术引用，均须保留原作者署名及本非商业许可声明文件，不得篡改或去除版权归属。
+4. **免责声明**：
+   - 本项目按“现状（AS IS）”提供，不附带任何明示或暗示的担保；使用者需确保仅对自有或已获合法授权的测试站点开展自动化测试，严禁用于任何未经授权的渗透、攻击或绕过安全验证行为，因违规使用产生的一切责任由使用者自行承担。
+
+## Summary (English)
+
+This project is licensed under the **PolyForm Noncommercial License 1.0.0** (https://polyformproject.org/licenses/noncommercial/1.0.0/).
+
+- **Permitted**: Personal learning, academic research, education, and noncommercial modification/sharing with proper attribution.
+- **Prohibited**: Any commercial use, commercial redistribution, paid SaaS hosting, or resale by any individual or organization without prior written permission from the copyright holder.
+- **Disclaimer**: Provided "as is", without warranty of any kind. Only test web applications you own or have explicit authorization to test.

@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>星云演示商城 — 极简自动化测试靶场</title>
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem('autotest_theme_mode') || 'system';
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var isDark = mode === 'dark' || (mode === 'system' && prefersDark);
+        document.documentElement.classList.toggle('dark', isDark);
+        document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/mall/mall.css" />
+</head>
+<body>
+  <div id="mall-app">
+    <!-- 顶部答辩沙盒控制条 -->
+    <div class="sandbox-bar" data-testid="sandbox-bar">
+      <div class="sandbox-title">
+        <span class="badge-live">毕业设计靶场</span>
+        <strong>星云演示商城</strong>
+        <span id="version-indicator" class="version-pill">当前版本：V1 标准版</span>
+      </div>
+      <div class="sandbox-controls">
+        <button id="toggle-version-btn" class="sb-btn sb-btn-primary" onclick="toggleUiVersion()">切换至 V2 改版（演示AI自愈）</button>
+        <label class="sb-check"><input type="checkbox" id="chk-bug-coupon" onchange="syncBugs()" /> 注入缺陷1：优惠券未减价</label>
+        <label class="sb-check"><input type="checkbox" id="chk-bug-login" onchange="syncBugs()" /> 注入缺陷2：空密码可登录</label>
+        <label class="sb-check"><input type="checkbox" id="chk-bug-cart" onchange="syncBugs()" /> 注入缺陷3：购物车负数量</label>
+        <button class="sb-btn sb-btn-danger" onclick="resetSandboxData()">一键重置商城数据</button>
+        <div class="mall-theme-switch" role="group" aria-label="靶场主题切换">
+          <button id="mall-theme-light" class="mt-btn" onclick="setMallTheme('light')">浅色</button>
+          <button id="mall-theme-dark" class="mt-btn" onclick="setMallTheme('dark')">深色</button>
+          <button id="mall-theme-system" class="mt-btn" onclick="setMallTheme('system')">系统</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 商城主导航栏（支持 V1 / V2 动态结构变化） -->
+    <header class="mall-header">
+      <div class="header-inner">
+        <div class="brand" onclick="resetSearch()">
+          <span class="brand-logo">NM</span>
+          <span>星云商城 <small id="mall-subtitle">NEBULA STORE</small></span>
+        </div>
+        <div class="search-wrap" id="search-container">
+          <!-- 动态按 V1/V2 渲染 -->
+        </div>
+        <nav class="nav-actions" id="nav-actions-container">
+          <!-- 动态按 V1/V2 渲染 -->
+        </nav>
+      </div>
+    </header>
+
+    <!-- 全局提示条 -->
+    <div id="toast-banner" data-testid="toast-banner" class="toast-banner hidden"></div>
+
+    <!-- 分类筛选与优惠券横幅 -->
+    <section class="hero-strip">
+      <div class="cat-tabs">
+        <button class="cat-btn active" onclick="filterCategory('全部', this)">全部商品</button>
+        <button class="cat-btn" onclick="filterCategory('音频数码', this)">音频数码</button>
+        <button class="cat-btn" onclick="filterCategory('外设键鼠', this)">外设键鼠</button>
+        <button class="cat-btn" onclick="filterCategory('电脑办公', this)">电脑办公</button>
+        <button class="cat-btn" onclick="filterCategory('配件好物', this)">配件好物</button>
+      </div>
+      <div class="coupon-hint">
+        可用测试优惠码：<code>SAVE30</code>（满200减30） / <code>SAVE50</code>（满500减50） / <code>WELCOME10</code>（满50减10）
+      </div>
+    </section>
+
+    <!-- 商品网格 -->
+    <main class="main-wrap">
+      <div id="product-grid" class="product-grid"></div>
+    </main>
+
+    <!-- 弹窗1：登录/注册 -->
+    <div id="auth-modal" class="modal hidden" role="dialog" aria-label="用户登录注册">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="auth-modal-title">账号登录</h3>
+          <button class="close-btn" onclick="closeModal('auth-modal')">×</button>
+        </div>
+        <div class="modal-tabs">
+          <button id="tab-login" class="tab-btn active" onclick="switchAuthMode('login')">登录</button>
+          <button id="tab-register" class="tab-btn" onclick="switchAuthMode('register')">注册新账号</button>
+        </div>
+        <div id="auth-form-container" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- 弹窗2：商品详情与评论 -->
+    <div id="detail-modal" class="modal hidden" role="dialog" aria-label="商品详情与评论">
+      <div class="modal-card modal-lg">
+        <div class="modal-head">
+          <h3 id="detail-modal-title" data-testid="detail-modal-title">商品详情</h3>
+          <button class="close-btn" onclick="closeModal('detail-modal')">×</button>
+        </div>
+        <div id="detail-modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- 弹窗3：购物车与优惠券结算 -->
+    <div id="cart-modal" class="modal hidden" role="dialog" aria-label="购物车与结算">
+      <div class="modal-card modal-lg">
+        <div class="modal-head">
+          <h3>我的购物车与结算</h3>
+          <button class="close-btn" onclick="closeModal('cart-modal')">×</button>
+        </div>
+        <div id="cart-modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- 弹窗4：我的订单、模拟支付与物流查询 -->
+    <div id="orders-modal" class="modal hidden" role="dialog" aria-label="我的订单与物流">
+      <div class="modal-card modal-lg">
+        <div class="modal-head">
+          <h3>我的订单与物流追踪</h3>
+          <button class="close-btn" onclick="closeModal('orders-modal')">×</button>
+        </div>
+        <div id="orders-modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- 弹窗5：收货地址管理 -->
+    <div id="address-modal" class="modal hidden" role="dialog" aria-label="收货地址管理">
+      <div class="modal-card modal-lg">
+        <div class="modal-head">
+          <h3>收货地址管理</h3>
+          <button class="close-btn" onclick="closeModal('address-modal')">×</button>
+        </div>
+        <div id="address-modal-body" class="modal-body"></div>
+      </div>
+    </div>
+  </div>
+  <script src="/mall/mall.js"></script>
+</body>
+</html>

@@ -1,0 +1,449 @@
+/* ==========================================================================
+   智测星云 — Vercel / Shadcn UI 极简黑白高对比严肃测试工程设计系统
+   支持：白色（浅色） / 黑色（深色） / 跟随系统设备（System）三态自适应
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+  /* 核心中性黑白高对比令牌 */
+  --bg-canvas: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f4f5;
+  --bg-hover: #f4f4f5;
+  --bg-active: #e4e4e7;
+  --border-color: #e4e4e7;
+  --border-strong: #d4d4d8;
+
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+
+  /* 严肃主交互反差色：白底黑按钮 */
+  --accent-bg: #09090b;
+  --accent-fg: #fafafa;
+  --accent-hover: #27272a;
+
+  /* 精准语义状态指示色（克制仅用于状态灯与结果标识） */
+  --status-pass: #15803d;
+  --status-pass-bg: #f0fdf4;
+  --status-pass-bd: #bbf7d0;
+  --status-warn: #b45309;
+  --status-warn-bg: #fffbeb;
+  --status-warn-bd: #fde68a;
+  --status-fail: #b91c1c;
+  --status-fail-bg: #fef2f2;
+  --status-fail-bd: #fecaca;
+  --status-run: #1d4ed8;
+  --status-run-bg: #eff6ff;
+  --status-run-bd: #bfdbfe;
+
+  /* 终端日志区 */
+  --console-bg: #0c0c0e;
+  --console-fg: #e4e4e7;
+  --console-bd: #27272a;
+
+  /* 字体与圆角尺度 */
+  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Courier New", monospace;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  /* 深度覆写 Element Plus 浅色变量 */
+  --el-color-primary: #09090b;
+  --el-color-primary-light-3: #3f3f46;
+  --el-color-primary-light-5: #71717a;
+  --el-color-primary-light-7: #d4d4d8;
+  --el-color-primary-light-8: #e4e4e7;
+  --el-color-primary-light-9: #f4f4f5;
+  --el-color-primary-dark-2: #000000;
+  --el-color-success: #15803d;
+  --el-color-warning: #b45309;
+  --el-color-danger: #b91c1c;
+  --el-bg-color: #ffffff;
+  --el-bg-color-page: #fafafa;
+  --el-bg-color-overlay: #ffffff;
+  --el-text-color-primary: #09090b;
+  --el-text-color-regular: #27272a;
+  --el-text-color-secondary: #71717a;
+  --el-border-color: #e4e4e7;
+  --el-border-color-light: #e4e4e7;
+  --el-border-color-lighter: #f4f4f5;
+  --el-fill-color-light: #f4f4f5;
+  --el-fill-color-lighter: #fafafa;
+  --el-border-radius-base: 6px;
+}
+
+html.dark {
+  color-scheme: dark;
+  --bg-canvas: #09090b;
+  --bg-surface: #111113;
+  --bg-subtle: #18181b;
+  --bg-hover: #1f1f23;
+  --bg-active: #27272a;
+  --border-color: #27272a;
+  --border-strong: #3f3f46;
+
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+
+  /* 严肃主交互反差色：黑底白按钮 */
+  --accent-bg: #fafafa;
+  --accent-fg: #09090b;
+  --accent-hover: #e4e4e7;
+
+  --status-pass: #4ade80;
+  --status-pass-bg: rgba(34, 197, 94, 0.12);
+  --status-pass-bd: rgba(34, 197, 94, 0.3);
+  --status-warn: #fbbf24;
+  --status-warn-bg: rgba(245, 158, 11, 0.12);
+  --status-warn-bd: rgba(245, 158, 11, 0.3);
+  --status-fail: #f87171;
+  --status-fail-bg: rgba(239, 68, 68, 0.12);
+  --status-fail-bd: rgba(239, 68, 68, 0.3);
+  --status-run: #60a5fa;
+  --status-run-bg: rgba(59, 130, 246, 0.14);
+  --status-run-bd: rgba(59, 130, 246, 0.32);
+
+  --console-bg: #050506;
+  --console-fg: #e4e4e7;
+  --console-bd: #27272a;
+
+  /* 深度覆写 Element Plus 深色变量 */
+  --el-color-primary: #fafafa;
+  --el-color-primary-light-3: #d4d4d8;
+  --el-color-primary-light-5: #a1a1aa;
+  --el-color-primary-light-7: #52525b;
+  --el-color-primary-light-8: #3f3f46;
+  --el-color-primary-light-9: #27272a;
+  --el-color-primary-dark-2: #ffffff;
+  --el-bg-color: #111113;
+  --el-bg-color-page: #09090b;
+  --el-bg-color-overlay: #18181b;
+  --el-text-color-primary: #fafafa;
+  --el-text-color-regular: #d4d4d8;
+  --el-text-color-secondary: #a1a1aa;
+  --el-border-color: #27272a;
+  --el-border-color-light: #27272a;
+  --el-border-color-lighter: #1f1f23;
+  --el-fill-color-blank: #111113;
+  --el-fill-color-light: #18181b;
+  --el-fill-color-lighter: #141417;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body, #app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+code, pre, .mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 通用工程页面原语 ---------- */
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.page-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.page-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.page-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+  margin-bottom: 16px;
+}
+
+.section-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  margin-bottom: 12px;
+}
+
+/* 严肃工程 KPI 指标网格（类似 Vercel Analytics） */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.kpi-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+}
+
+.kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.kpi-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-top: 6px;
+  line-height: 1.1;
+}
+
+.kpi-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
+/* 精准语义状态徽章（圆点 + 1px细边） */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.status-pill .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.status-pill.pass {
+  color: var(--status-pass);
+  background: var(--status-pass-bg);
+  border-color: var(--status-pass-bd);
+}
+.status-pill.pass .dot { background: var(--status-pass); }
+
+.status-pill.warn {
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn-bd);
+}
+.status-pill.warn .dot { background: var(--status-warn); }
+
+.status-pill.fail {
+  color: var(--status-fail);
+  background: var(--status-fail-bg);
+  border-color: var(--status-fail-bd);
+}
+.status-pill.fail .dot { background: var(--status-fail); }
+
+.status-pill.run {
+  color: var(--status-run);
+  background: var(--status-run-bg);
+  border-color: var(--status-run-bd);
+}
+.status-pill.run .dot {
+  background: var(--status-run);
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+/* 终端与代码查看区 */
+.code-viewer {
+  background: var(--console-bg);
+  color: var(--console-fg);
+  border: 1px solid var(--console-bd);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  overflow: auto;
+  max-height: 480px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+
+/* ---------- 深度覆写 Element Plus 实现纯粹黑白高对比质感 ---------- */
+.el-button--primary:not(.is-link):not(.is-plain) {
+  background-color: var(--accent-bg) !important;
+  border-color: var(--accent-bg) !important;
+  color: var(--accent-fg) !important;
+  font-weight: 500;
+}
+.el-button--primary:not(.is-link):not(.is-plain):hover {
+  background-color: var(--accent-hover) !important;
+  border-color: var(--accent-hover) !important;
+}
+.el-button--primary.is-plain {
+  background-color: var(--bg-surface) !important;
+  border-color: var(--border-strong) !important;
+  color: var(--text-primary) !important;
+}
+.el-button--primary.is-plain:hover {
+  background-color: var(--bg-hover) !important;
+  border-color: var(--text-primary) !important;
+}
+
+html.dark .el-button--primary.is-link {
+  color: #e4e4e7 !important;
+}
+html.dark .el-button--primary.is-link:hover {
+  color: #ffffff !important;
+}
+
+.el-button {
+  border-radius: var(--radius-md) !important;
+  box-shadow: none !important;
+}
+
+.el-table {
+  --el-table-header-bg-color: var(--bg-subtle);
+  --el-table-row-hover-bg-color: var(--bg-hover);
+  --el-table-border-color: var(--border-color);
+  --el-table-bg-color: var(--bg-surface);
+  --el-table-tr-bg-color: var(--bg-surface);
+  font-size: 13px;
+}
+
+.el-table th.el-table__cell {
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-size: 12px;
+  padding: 9px 0;
+}
+
+.el-table td.el-table__cell {
+  padding: 9px 0;
+}
+
+.el-dialog {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg) !important;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28) !important;
+}
+
+.el-dialog__header {
+  border-bottom: 1px solid var(--border-color);
+  margin-right: 0 !important;
+  padding: 14px 20px !important;
+}
+
+.el-dialog__title {
+  font-size: 15px !important;
+  font-weight: 600 !important;
+  color: var(--text-primary) !important;
+}
+
+.el-tabs--border-card {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-color) !important;
+  border-radius: var(--radius-md) !important;
+  box-shadow: none !important;
+}
+
+.el-tabs--border-card > .el-tabs__header {
+  background: var(--bg-subtle) !important;
+  border-bottom: 1px solid var(--border-color) !important;
+}
+
+.el-tabs--border-card > .el-tabs__header .el-tabs__item.is-active {
+  background: var(--bg-surface) !important;
+  color: var(--text-primary) !important;
+  font-weight: 600;
+}
+
+.el-radio-button__original-radio:checked + .el-radio-button__inner {
+  background-color: var(--accent-bg) !important;
+  border-color: var(--accent-bg) !important;
+  color: var(--accent-fg) !important;
+  box-shadow: none !important;
+}
+
+.el-alert {
+  border-radius: var(--radius-md) !important;
+  border: 1px solid var(--border-color) !important;
+}
+
+/* 细窄严肃滚动条 */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
