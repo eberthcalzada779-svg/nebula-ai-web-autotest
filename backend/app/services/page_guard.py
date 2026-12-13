@@ -44,11 +44,13 @@ BLOCKED_BODY_KEYWORDS: Tuple[str, ...] = (
 BLOCKED_OUTPUT_MARKERS: Tuple[str, ...] = (
     "[env_blocked]",
     "__ngx_captcha",
-    "安全验证",
     "请算出图中的结果",
     "网关安全验证",
     "人机验证",
     "verify you are human",
+    "页面标题命中安全验证拦截",
+    "页面正文命中安全验证提示",
+    "url 命中安全验证拦截路径",
 )
 
 # 严格验证码契约专项用例白名单正则（仅匹配标题，严禁扫描长段自然语言需求，并排除常规业务词）
@@ -148,6 +150,87 @@ def assert_page_not_blocked(pg) -> None:
         except Exception:
             pass
         pytest.skip(f"[ENV_BLOCKED] {reason}（请先在项目管理页配置有效 storage_state 登录态，不计入业务失败）")
+
+
+def click_and_follow(pg, locator, timeout: int = 8000):
+    """
+    通用新标签页安全点击跟随助手：
+    - 若目标元素（或其最近祖先 <a>）声明 target="_blank"，自动通过 context.expect_page 接管新标签页并返回；
+    - 若未显式声明 _blank 但点击后由 JS window.open 弹出新标签页，同样自动切换并返回新 Page；
+    - 若为同页跳转或同页交互，零额外超时等待，直接返回原 Page。
+    """
+    target_attr = ""
+    try:
+        target_attr = (locator.get_attribute("target", timeout=1500) or "").strip().lower()
+        if not target_attr:
+            target_attr = (
+                locator.evaluate("el => (el.closest && el.closest('a') ? el.closest('a').getAttribute('target') : '') || ''")
+                or ""
+            ).strip().lower()
+    except Exception:
+        target_attr = ""
+
+    if target_attr == "_blank":
+        with pg.context.expect_page(timeout=timeout) as _np_info:
+            locator.click()
+        new_pg = _np_info.value
+        try:
+            new_pg.wait_for_load_state("domcontentloaded", timeout=timeout)
+        except Exception:
+            pass
+        assert_page_not_blocked(new_pg)
+        return new_pg
+
+    before_pages = list(pg.context.pages)
+    locator.click()
+    if len(pg.context.pages) > len(before_pages):
+        new_pg = [p for p in pg.context.pages if p not in before_pages][-1]
+        try:
+            new_pg.wait_for_load_state("domcontentloaded", timeout=timeout)
+        except Exception:
+            pass
+        assert_page_not_blocked(new_pg)
+        return new_pg
+    try:
+        pg.wait_for_timeout(120)
+    except Exception:
+        pass
+    if len(pg.context.pages) > len(before_pages):
+        new_pg = [p for p in pg.context.pages if p not in before_pages][-1]
+        try:
+            new_pg.wait_for_load_state("domcontentloaded", timeout=timeout)
+        except Exception:
+            pass
+        assert_page_not_blocked(new_pg)
+        return new_pg
+    return pg
+
+
+def visible_first(locator):
+    """
+    显式从多重匹配定位器中筛选首个 is_visible() 的可见节点；
+    若前 20 个候选均不可见或计数异常，回退 locator.first。
+    """
+    try:
+        cnt = locator.count()
+        for idx in range(min(cnt, 20)):
+            item = locator.nth(idx)
+            try:
+                if item.is_visible():
+                    return item
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return locator.first
+
+
+def get_test_credentials() -> tuple:
+    """从安全环境变量读取被测站点通用测试账号与密码（严禁在脚本或日志中硬编码明文密码）。"""
+    return (
+        os.environ.get("TARGET_TEST_USER", "").strip(),
+        os.environ.get("TARGET_TEST_PASSWORD", "").strip(),
+    )
 '''
 
 
@@ -239,6 +322,48 @@ _ANONYMOUS_CASE_TITLE_KEYWORDS: Tuple[str, ...] = (
     "无验证cookie",
 )
 
+_PRECONDITION_SECTION_RE = re.compile(
+    r"前置条件[:：]\s*(.+?)(?=(?:[;\n；]\s*|\s+)(?:操作步骤|测试步骤|执行步骤|步骤|预期结果|测试数据|备注|前置条件|关联\s*URL)[:：]|$)",
+    re.S,
+)
+_PRECONDITION_NEGATED_AUTH_RE = re.compile(
+    r"(?:不依赖|非|不用|不使用|无需|无须|未绑定|没有|无|清除|清空|剥离|不带|不含|不传入)\s*(?:任何\s*)?(?:(?:已登录(?:态|状态)?|需登录态|storage_state|登录态(?:上下文)?|cookie)(?:\s*[/、,，或与和]\s*)?)+",
+    re.I,
+)
+_PRECONDITION_AUTH_EXCLUDE_RE = re.compile(
+    r"(?:(?<!未)已登录(?:态|状态)?|需登录态|storage_state|登录态上下文|使用已登录|保持登录态)",
+    re.I,
+)
+_PRECONDITION_ANON_KEYWORDS: Tuple[str, ...] = (
+    "未登录态",
+    "未登录",
+    "空白无cookie",
+    "无cookie",
+    "无验证cookie",
+    "匿名上下文",
+    "匿名访问",
+    "匿名态",
+    "游客态",
+    "无登录态",
+    "干净会话",
+    "干净上下文",
+    "冷启动",
+    "未绑定登录态",
+)
+
+
+def _extract_preconditions_text(requirement: str = "", meta: Optional[Dict[str, Any]] = None) -> str:
+    """提取用例 meta 或自然语言需求中的“前置条件：...”段落文本。"""
+    parts: List[str] = []
+    if meta and meta.get("preconditions"):
+        parts.append(str(meta.get("preconditions") or "").strip())
+    if requirement:
+        for m in _PRECONDITION_SECTION_RE.finditer(requirement):
+            seg = (m.group(1) or "").strip()
+            if seg and seg not in parts:
+                parts.append(seg)
+    return "\n".join(parts).strip()
+
 
 def is_isolated_logout_case(title: str = "", requirement: str = "") -> bool:
     """识别会主动调用退出/注销接口销毁服务端 Session 的用例，防止其污染全局共享 storage_state。"""
@@ -262,17 +387,40 @@ def is_anonymous_target_case(
     自动使用干净匿名 BrowserContext，避免被站点重定向或销毁全局共享 PHPSESSID。
     """
     t = (title or "").strip()
-    if not t:
+    req = (requirement or "").strip()
+    pre_text = _extract_preconditions_text(req, meta)
+    if not t and not req and not meta:
         return False
-    if is_isolated_logout_case(t, requirement):
+    if is_isolated_logout_case(t, req):
         return True
-    t_low = t.lower()
-    if any(k in t for k in ("已登录", "个人中心")):
-        return False
     if meta:
         feas = str(meta.get("automation_feasibility") or "")
         if "需登录态" in feas or "storage_state" in feas.lower():
             return False
+
+    pre_low = pre_text.lower()
+    if pre_low:
+        pre_cleaned = _PRECONDITION_NEGATED_AUTH_RE.sub(" ", pre_text)
+        has_pre_anon = any(kw in pre_low for kw in _PRECONDITION_ANON_KEYWORDS)
+        has_pre_auth = bool(_PRECONDITION_AUTH_EXCLUDE_RE.search(pre_cleaned))
+        if has_pre_auth and not has_pre_anon:
+            return False
+        if has_pre_anon and not has_pre_auth:
+            return True
+
+    t_low = t.lower()
+    if re.search(r"(?<!未)已登录", t) or ("个人中心" in t and "未登录" not in t and "匿名" not in t):
+        return False
+
+    if req:
+        # 剥离“预期结果：...”等后续结果描述及否定前缀，防止“预期跳转登录页而非已登录态首页”误判
+        req_head = re.split(r"(?:[;\n；]\s*|\s+)预期结果[:：]", req, maxsplit=1)[0]
+        req_low = req_head.lower()
+        req_cleaned = _PRECONDITION_NEGATED_AUTH_RE.sub(" ", req_head)
+        if any(kw in req_low for kw in ("未登录态", "空白无cookie", "无验证cookie", "匿名上下文", "空白无 cookie")):
+            if not _PRECONDITION_AUTH_EXCLUDE_RE.search(req_cleaned):
+                return True
+
     return any(kw in t_low for kw in _ANONYMOUS_CASE_TITLE_KEYWORDS)
 
 
@@ -448,6 +596,31 @@ def build_health_check_url(base_url: str, health_check_path: str = "") -> str:
     return urljoin(base.rstrip("/") + "/", hp.lstrip("/"))
 
 
+_WRITE_HTTP_PREFIX_RE = re.compile(r"\b(?:POST|PUT|DELETE|PATCH)\s+$", re.I)
+_STATIC_ASSET_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js|map|woff2?|ttf|eot|json|xml|pdf|zip|xlsx?|csv)(?:\?|$)",
+    re.I,
+)
+
+
+_STEPS_SECTION_RE = re.compile(
+    r"(?:操作步骤|测试步骤|执行步骤|步骤)[:：]\s*(.+?)(?=(?:[;\n；]\s*|\s+)(?:前置条件|预期结果|测试数据|备注|关联\s*URL)[:：]|$)",
+    re.S,
+)
+
+
+def _extract_steps_text(requirement: str = "") -> str:
+    """提取自然语言需求中的“步骤/操作步骤/测试步骤：...”段落文本。"""
+    if not requirement:
+        return ""
+    parts: List[str] = []
+    for m in _STEPS_SECTION_RE.finditer(requirement):
+        seg = (m.group(1) or "").strip()
+        if seg and seg not in parts:
+            parts.append(seg)
+    return "\n".join(parts).strip()
+
+
 def extract_target_urls(
     base_url: str,
     related_urls: str = "",
@@ -465,18 +638,27 @@ def extract_target_urls(
     parsed_base = urlparse(base)
     base_origin = f"{parsed_base.scheme}://{parsed_base.netloc}" if parsed_base.scheme and parsed_base.netloc else ""
 
+    write_endpoints = extract_api_endpoints(base_url, related_urls=related_urls, requirement=requirement)
+    write_paths = {
+        (urlparse(ep).path or "/").rstrip("/").lower() or "/"
+        for ep in write_endpoints
+        if ep
+    }
+
     candidates: List[str] = []
     seen = set()
 
-    def _try_add(raw_token: str, is_post_hint: bool = False) -> None:
+    def _try_add(raw_token: str, is_post_hint: bool = False, filter_write_paths: bool = False) -> None:
         if is_post_hint:
             return
         tok = raw_token.strip().strip("`'\"()[]<>，。；;,")
         if not tok:
             return
-        # 过滤模板占位符、纯注销动作、网关拦截路径及明确用于测试 404 的不存在路径
+        # 过滤模板占位符、纯注销动作、网关拦截路径、静态资源及明确用于测试 404 的不存在路径
         low = tok.lower()
-        if any(x in low for x in ("<", ">", "__ngx_captcha", "/logout", "nonexistent", "goods-99999999")):
+        if any(x in low for x in ("<", ">", "__ngx_captcha", "/logout", "nonexistent")):
+            return
+        if _STATIC_ASSET_EXT_RE.search(low):
             return
         if tok.startswith(("http://", "https://")):
             full = rewrite_url_to_base_origin(tok, base)
@@ -484,6 +666,10 @@ def extract_target_urls(
             full = urljoin(base_origin + "/", tok.lstrip("/"))
         else:
             return
+        if filter_write_paths and write_paths:
+            full_path = (urlparse(full).path or "/").rstrip("/").lower() or "/"
+            if full_path in write_paths:
+                return
         if full not in seen:
             seen.add(full)
             candidates.append(full)
@@ -503,19 +689,107 @@ def extract_target_urls(
                 rest = method_m.group(2).strip()
             # 去掉括注，如“（断言阻断）”
             rest = re.split(r"[（(\s]", rest)[0].strip()
-            _try_add(rest, is_post_hint=is_post)
+            _try_add(rest, is_post_hint=is_post, filter_write_paths=False)
 
-    # 2. 若未解析出有效 URL，再从自然语言需求中提取同源显式 URL 或 .html 相对路径
+    # 2. 若未解析出有效 GET URL（含 related_urls 仅有 POST 等情况），按优先级从需求文本提取：
+    #    a) 优先扫描“前置条件：...”和“步骤：...”段落（提取真实访问页面路径，过滤写接口集合）
+    #    b) 仅当上述段落仍未提取出任何 URL 时，再扫描需求其余段落（避免“测试数据：”接口列表抢占 max_urls）
+    def _scan_text_for_get_urls(text: str, allow_bare_route: bool = False) -> None:
+        if not text or len(candidates) >= max_urls:
+            return
+        before_cnt = len(candidates)
+        for m in re.finditer(r"https?://[^\s'\"`，。；;）)\]>]+", text):
+            prefix_slice = text[max(0, m.start() - 12) : m.start()]
+            if _WRITE_HTTP_PREFIX_RE.search(prefix_slice):
+                continue
+            _try_add(m.group(0), filter_write_paths=True)
+        for m in re.finditer(
+            r"(?<![a-zA-Z0-9_])(/[a-zA-Z0-9_\-/]+\.(?:html?|php|aspx?|jsp)(?:\?[^\s'\"`，。；;）)\]>]+)?)",
+            text,
+        ):
+            prefix_slice = text[max(0, m.start() - 12) : m.start()]
+            if _WRITE_HTTP_PREFIX_RE.search(prefix_slice):
+                continue
+            _try_add(m.group(1), filter_write_paths=True)
+        if allow_bare_route and len(candidates) == before_cnt:
+            for m in re.finditer(
+                r"(?<![a-zA-Z0-9_:/])(/[a-zA-Z][a-zA-Z0-9_\-]*(?:/[a-zA-Z0-9_\-]+)*(?:\?[^\s'\"`，。；;）)\]>]+)?)",
+                text,
+            ):
+                prefix_slice = text[max(0, m.start() - 12) : m.start()]
+                if _WRITE_HTTP_PREFIX_RE.search(prefix_slice):
+                    continue
+                _try_add(m.group(1), filter_write_paths=True)
+
     if not candidates and requirement:
-        for m in re.finditer(r"https?://[^\s'\"`，。；;）)]+", requirement):
-            _try_add(m.group(0))
+        pre_text = _extract_preconditions_text(requirement)
+        steps_text = _extract_steps_text(requirement)
+        if pre_text:
+            _scan_text_for_get_urls(pre_text, allow_bare_route=True)
+        if steps_text and len(candidates) < max_urls:
+            _scan_text_for_get_urls(steps_text, allow_bare_route=True)
         if not candidates:
-            for m in re.finditer(r"(?<![a-zA-Z0-9])(/[a-zA-Z0-9_\-/]+\.html(?:\?[^\s'\"`，。；;）)]+)?)", requirement):
-                _try_add(m.group(1))
+            _scan_text_for_get_urls(requirement, allow_bare_route=False)
 
     if candidates:
         return candidates[:max_urls]
     return [base]
+
+
+def extract_api_endpoints(
+    base_url: str,
+    related_urls: str = "",
+    requirement: str = "",
+) -> List[str]:
+    """
+    独立提取用例声明的写接口端点（POST/PUT/DELETE/PATCH），
+    供脚本生成层显式区分“仅用于 expect_response 监听或页面点击触发，严禁 page.goto()”。
+    """
+    base = (base_url or "").strip()
+    parsed_base = urlparse(base) if base else None
+    base_origin = (
+        f"{parsed_base.scheme}://{parsed_base.netloc}"
+        if parsed_base and parsed_base.scheme and parsed_base.netloc
+        else ""
+    )
+
+    endpoints: List[str] = []
+    seen = set()
+
+    def _add_ep(raw_token: str) -> None:
+        tok = raw_token.strip().strip("`'\"()[]<>，。；;,")
+        if not tok or "<" in tok or ">" in tok:
+            return
+        if tok.startswith(("http://", "https://")):
+            full = rewrite_url_to_base_origin(tok, base) if base_origin else tok
+        elif tok.startswith("/"):
+            full = urljoin(base_origin + "/", tok.lstrip("/")) if base_origin else tok
+        else:
+            return
+        if full not in seen:
+            seen.add(full)
+            endpoints.append(full)
+
+    if related_urls:
+        segments = re.split(r"[;\n；]+|->", related_urls)
+        for seg in segments:
+            s = seg.strip()
+            if not s:
+                continue
+            m = re.match(r"^(POST|PUT|DELETE|PATCH)\s+(.+)$", s, re.I)
+            if m:
+                rest = re.split(r"[（(\s]", m.group(2).strip())[0].strip()
+                _add_ep(rest)
+
+    if requirement:
+        for m in re.finditer(
+            r"\b(?:POST|PUT|DELETE|PATCH)\s+([^\s'\"`，。；;）)\]>]+)",
+            requirement,
+            re.I,
+        ):
+            _add_ep(m.group(1))
+
+    return endpoints
 
 
 def probe_preflight_session(
@@ -632,11 +906,44 @@ def probe_preflight_session(
                         }
 
                     target_low = target_url.lower()
-                    is_protected_probe = (
-                        (hp_low and "login" not in hp_low and target_url == fallback_url)
-                        or any(k in target_low for k in ("/user/", "/cart", "/order", "/buy", "/useraddress"))
+                    target_path = urlparse(target_url).path.lower()
+                    hp_path = urlparse(fallback_url).path.lower() if hp_low else ""
+                    _protected_route_markers = (
+                        "/user",
+                        "/account",
+                        "/profile",
+                        "/member",
+                        "/dashboard",
+                        "/settings",
+                        "/cart",
+                        "/checkout",
+                        "/order",
+                        "/buy",
+                        "/admin",
+                        "/console",
+                        "/workspace",
                     )
-                    if is_protected_probe and re.search(r"/(?:user/)?login(?:info)?(?:\.html)?(?:\?|$)", final_url, re.I):
+                    _auth_page_re = re.compile(
+                        r"/(?:(?:user|account|member|auth|passport|admin)/)?(?:login(?:info)?|sign[-_]?in|auth)(?:\.html?)?(?:\?|$)",
+                        re.I,
+                    )
+                    target_is_auth_page = bool(_auth_page_re.search(target_url)) or any(
+                        kw in target_path for kw in ("login", "signin", "sign-in", "register", "signup", "forgot")
+                    )
+                    is_protected_probe = (not target_is_auth_page) and (
+                        (
+                            bool(hp_low)
+                            and "login" not in hp_low
+                            and "signin" not in hp_low
+                            and (target_url == fallback_url or (hp_path and target_path == hp_path))
+                        )
+                        or any(mk in target_path for mk in _protected_route_markers)
+                    )
+                    redirected_to_login = bool(_auth_page_re.search(final_url)) or bool(
+                        re.search(r"[?&](?:next|redirect|return_?url|back|from)=", final_url, re.I)
+                        and re.search(r"(?:login|signin|sign-in|auth)", final_url, re.I)
+                    )
+                    if is_protected_probe and redirected_to_login:
                         saved_shot = _capture_shot()
                         context.close()
                         return {

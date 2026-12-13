@@ -18,7 +18,7 @@ from .core_utils import hash_password
 
 
 DEFAULT_SETTINGS = [
-    ("max_log_retention", "50", "测试日志最大保存条数上限（支持 5~500 自定义）"),
+    ("max_log_retention", "300", "测试日志最大保存条数上限（支持 5~1000 自定义）"),
     ("llm_min_interval_sec", "2.0", "大模型 API 最小串行调用间隔（秒），防止触发 429 限流"),
     ("llm_max_retries", "3", "大模型遇 429/超时最大指数退避重试次数"),
     ("llm_auto_fallback_offline", "true", "大模型连续限流或断网时自动平滑降级到离线演示兜底"),

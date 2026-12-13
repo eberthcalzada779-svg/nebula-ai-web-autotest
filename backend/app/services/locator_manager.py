@@ -4,6 +4,8 @@ import csv
 import hashlib
 import io
 import json
+import re
+from collections import Counter
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
@@ -201,6 +203,86 @@ def import_locator_file(db: Session, project_id: int, filename: str, raw_bytes: 
     }
 
 
+def _norm_locator_path(path_or_url: str) -> str:
+    """将 URL 或页面路径归一化为小写 path（空串与根路径统一为 '/'，非根路径去掉尾斜杠）。"""
+    raw = (path_or_url or "").strip()
+    if not raw:
+        return "/"
+    try:
+        parsed = urlparse(raw)
+        path = (parsed.path or "/").strip().lower()
+    except Exception:
+        path = raw.lower()
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    return path or "/"
+
+
+def _extract_path_tokens(path_str: str) -> List[str]:
+    """从 URL 路径中提取通用语义分段 token（剥离常见动态后缀与纯数字 ID）。"""
+    clean = _norm_locator_path(path_str)
+    clean = re.sub(r"\.(html?|php|aspx?|jsp|do)$", "", clean)
+    raw_parts = [p for p in re.split(r"[/\-_.]+", clean) if p]
+    tokens: List[str] = []
+    for p in raw_parts:
+        if p.isdigit() or len(p) <= 1:
+            continue
+        if p not in tokens:
+            tokens.append(p)
+    return tokens
+
+
+_STOP_ZH_TOKENS = {"页面", "模块", "元素", "控件", "区域", "默认"}
+
+
+def _tokenize_bilingual(text: str) -> set:
+    """通用中英文分词（英文词 + 中文连续片断及 2-gram），零站点词表硬编码。"""
+    if not text:
+        return set()
+    low = text.lower()
+    tokens = set(re.findall(r"[a-z0-9_]{2,}", low))
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", low):
+        if len(seg) <= 8 and seg not in _STOP_ZH_TOKENS:
+            tokens.add(seg)
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if bg not in _STOP_ZH_TOKENS:
+                tokens.add(bg)
+    return tokens
+
+
+_GENERIC_WRITE_WORDS = (
+    "加入", "添加", "新增", "创建", "下单", "结算", "提交", "修改", "编辑", "更新",
+    "删除", "移除", "清空", "取消", "保存", "注册", "退出", "支付", "确认收货",
+    "购物车", "收货地址", "收藏", "try:", "finally:",
+)
+
+_GENERIC_ANCHOR_WORDS = (
+    "首页", "入口", "导航", "登录", "搜索", "列表", "详情", "加入", "添加", "提交",
+    "确认", "确定", "保存", "弹窗", "菜单", "分类", "结算",
+    "home", "index", "login", "search", "list", "detail", "add", "submit",
+    "confirm", "save", "modal", "dialog", "menu", "checkout", "ok", "btn",
+)
+
+
+def _infer_stateful_write_context(
+    title: str,
+    module_name: str,
+    requirement: str,
+    target_urls: Optional[List[str]],
+) -> bool:
+    """纯通用有状态写特征识别（用于 is_stateful_write 未显式传入时的默认判断）。"""
+    combined = f"{module_name} {title} {requirement}".strip()
+    if not combined and not target_urls:
+        return False
+    low = combined.lower()
+    if any(w in low for w in _GENERIC_WRITE_WORDS):
+        return True
+    if re.search(r"\b(POST|PUT|DELETE|PATCH)\b", combined, re.I):
+        return True
+    return False
+
+
 def match_project_locators(
     db: Session,
     project_id: int,
@@ -209,10 +291,13 @@ def match_project_locators(
     title: str = "",
     requirement: str = "",
     max_items: int = 100,
+    is_stateful_write: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """
-    提取项目的用户自定义定位元素库，按与当前用例目标页面 URL / 模块 / 标题的相关度智能排序返回，
-    避免大型定位库（如 139 条）因按字母序硬截断而丢弃目标页关键元素。
+    提取项目的用户自定义定位元素库，按与当前用例目标页面 URL 路径段重合度、
+    元素名/页面名/描述中英文分词匹配与页面频次权重智能排序返回；
+    对于有状态写用例，在预算内固定保留 Top 8~10 条项目定位库高频通用前置锚点，
+    消除跨多页前置链路的结构性盲区，同时 100% 保持站点无关通用性。
     """
     rows = (
         db.query(LocatorElement)
@@ -224,57 +309,145 @@ def match_project_locators(
         return []
 
     target_paths: List[str] = []
+    target_path_tokens_list: List[List[str]] = []
     for u in (target_urls or []):
         try:
-            p = (urlparse((u or "").strip()).path or "/").lower()
+            p = _norm_locator_path(u)
             if p and p not in target_paths:
                 target_paths.append(p)
+                target_path_tokens_list.append(_extract_path_tokens(p))
         except Exception:
             pass
+    target_paths_set = set(target_paths)
+
+    # 统计项目内各规范化页面路径的元素频次，作为通用结构权重依据
+    page_freq: Counter = Counter(_norm_locator_path(r.page_url_pattern or "/") for r in rows)
+    max_page_freq = max(page_freq.values()) if page_freq else 1
 
     ctx_text = f"{module_name} {title} {requirement}".lower()
+    ctx_tokens = _tokenize_bilingual(ctx_text)
     has_ctx = bool(target_paths or ctx_text.strip())
 
     scored: List[Tuple[int, int, LocatorElement]] = []
+    row_norm_paths: Dict[int, str] = {}
     for idx, r in enumerate(rows):
+        norm_pat = _norm_locator_path(r.page_url_pattern or "/")
+        row_norm_paths[r.id] = norm_pat
         score = 0
         if has_ctx:
             pat = (r.page_url_pattern or "").strip().lower()
             pname = (r.page_name or "").strip().lower()
             ename = (r.element_name or "").strip().lower()
+            desc = (r.description or "").strip().lower()
+
+            # 1. 通用 URL 路径段重合度打分（零单站路径前缀硬编码）
             if pat and target_paths:
-                for tp in target_paths:
-                    if pat == tp or (pat != "/" and (pat in tp or tp in pat)):
-                        score += 120
+                pat_tokens = _extract_path_tokens(norm_pat)
+                best_url_score = 0
+                for tp, tp_tokens in zip(target_paths, target_path_tokens_list):
+                    if norm_pat == tp:
+                        best_url_score = max(best_url_score, 130)
                         break
-                    if "/goods-" in pat and "/goods-" in tp:
-                        score += 110
-                        break
-                    if "/search" in pat and "/search" in tp:
-                        score += 100
-                        break
-                    if "/order" in pat and "/order" in tp:
-                        score += 100
-                        break
+                    if norm_pat != "/" and (norm_pat in tp or tp in norm_pat):
+                        best_url_score = max(best_url_score, 110)
+                        continue
+                    if pat_tokens and tp_tokens:
+                        overlap = set(pat_tokens) & set(tp_tokens)
+                        if overlap:
+                            union_len = max(len(set(pat_tokens) | set(tp_tokens)), 1)
+                            ratio_score = int(round((len(overlap) / union_len) * 90))
+                            first_seg_bonus = 20 if pat_tokens[0] == tp_tokens[0] else 0
+                            best_url_score = max(best_url_score, min(105, ratio_score + first_seg_bonus + len(overlap) * 12))
+                score += best_url_score
+
+            # 2. 页面名、元素名、描述的中英文分词匹配（零固定业务词表硬编码）
             if pname:
                 clean_pname = pname.split("（")[0].split("(")[0].strip()
                 if clean_pname and clean_pname in ctx_text:
                     score += 60
-                else:
-                    for kw in ("登录", "注册", "找回密码", "首页", "分类", "搜索", "商品详情", "购物车", "地址", "订单", "结算", "个人中心", "收藏", "足迹", "积分", "售后", "404"):
-                        if kw in pname and kw in ctx_text:
-                            score += 45
-                            break
-            if ename and ename in ctx_text:
-                score += 35
+                elif ctx_tokens:
+                    p_hits = len(_tokenize_bilingual(clean_pname) & ctx_tokens)
+                    if p_hits:
+                        score += min(48, p_hits * 16)
+
+            if ename:
+                if ename in ctx_text:
+                    score += 40
+                elif ctx_tokens:
+                    e_hits = len(_tokenize_bilingual(ename) & ctx_tokens)
+                    if e_hits:
+                        score += min(32, e_hits * 12)
+
+            if desc and ctx_tokens:
+                d_hits = len(_tokenize_bilingual(desc) & ctx_tokens)
+                if d_hits:
+                    score += min(24, d_hits * 8)
+
             if r.locator_value and len(r.locator_value) >= 4 and r.locator_value.lower() in ctx_text:
                 score += 50
-            if pat == "/" or "商城首页" in pname:
+
+            # 3. 通用根路径与页面频次结构权重
+            if norm_pat == "/":
                 score += 15
+            freq_bonus = int(round((page_freq.get(norm_pat, 1) / max(1, max_page_freq)) * 10))
+            score += freq_bonus
+
         scored.append((-score, idx, r))
 
     scored.sort(key=lambda x: (x[0], x[1]))
-    chosen = [item[2] for item in scored[: max(1, max_items)]]
+    budget = max(1, max_items)
+
+    effective_stateful = (
+        bool(is_stateful_write)
+        if is_stateful_write is not None
+        else _infer_stateful_write_context(title, module_name, requirement, target_urls)
+    )
+
+    if effective_stateful and len(rows) > budget:
+        anchor_quota = min(10, max(8, round(budget * 0.3))) if budget >= 20 else max(1, budget // 3)
+        primary_quota = max(1, budget - anchor_quota)
+        primary_chosen = [item[2] for item in scored[:primary_quota]]
+        primary_ids = {r.id for r in primary_chosen}
+
+        # 从其余库内定位元素中筛选 Top 8~10 条通用前置锚点（根路径 / 入口、高频列表/详情/提交/确认弹窗基础交互）
+        anchor_candidates: List[Tuple[int, int, int, LocatorElement]] = []
+        for idx, r in enumerate(rows):
+            if r.id in primary_ids:
+                continue
+            norm_pat = row_norm_paths.get(r.id, "/")
+            ename_low = (r.element_name or "").lower()
+            pname_low = (r.page_name or "").lower()
+            desc_low = (r.description or "").lower()
+            combined_low = f"{pname_low} {ename_low} {desc_low}"
+
+            a_score = 0
+            if norm_pat == "/":
+                a_score += 45
+            elif norm_pat not in target_paths_set:
+                a_score += 8
+            a_score += int(round((page_freq.get(norm_pat, 1) / max(1, max_page_freq)) * 25))
+            if any(w in ename_low for w in _GENERIC_ANCHOR_WORDS):
+                a_score += 28
+            elif any(w in combined_low for w in _GENERIC_ANCHOR_WORDS):
+                a_score += 18
+            if (r.locator_type or "").lower() in ("testid", "role", "css", "label"):
+                a_score += 5
+            anchor_candidates.append((-a_score, -page_freq.get(norm_pat, 1), idx, r))
+
+        anchor_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+        anchor_chosen = [item[3] for item in anchor_candidates[:anchor_quota]]
+        chosen = primary_chosen + anchor_chosen
+        if len(chosen) < budget:
+            used_ids = {r.id for r in chosen}
+            for _, _, r in scored:
+                if r.id not in used_ids:
+                    chosen.append(r)
+                    used_ids.add(r.id)
+                if len(chosen) >= budget:
+                    break
+    else:
+        chosen = [item[2] for item in scored[:budget]]
+
     return [
         {
             "id": r.id,

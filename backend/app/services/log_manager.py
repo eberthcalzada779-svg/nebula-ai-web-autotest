@@ -1,4 +1,4 @@
-"""测试运行日志管理服务：默认 50 条上限（5~500 可自定义）滚动淘汰 + 末尾结构化五维归因报告生成。"""
+"""测试运行日志管理服务：默认 300 条上限（5~1000 可自定义）滚动淘汰 + 末尾结构化五维归因报告生成。"""
 
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -135,10 +135,10 @@ def append_structured_diagnosis_footer(
 
 def enforce_log_retention(db: Session) -> int:
     """
-    第 18 项决策：按 system_settings.max_log_retention（默认 50，范围 5~500）自动滚动淘汰最旧 .log 文件，
+    第 18 项决策 & V3.9 扩展：按 system_settings.max_log_retention（默认 300，自定义范围 5~1000，底层兼容下限 1）自动滚动淘汰最旧 .log 文件，
     仅删最旧 .log 物理文件并置 file_exists=False，绝不误删 Allure 报告与历史统计数据。
     """
-    max_keep = max(1, min(500, get_setting_int(db, "max_log_retention", 50)))
+    max_keep = max(1, min(1000, get_setting_int(db, "max_log_retention", 300)))
     active_logs = (
         db.query(TestLog)
         .filter(TestLog.file_exists == True)

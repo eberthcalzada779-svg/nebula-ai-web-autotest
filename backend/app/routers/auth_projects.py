@@ -40,6 +40,9 @@ class ProjectIn(BaseModel):
     viewport_width: int = 1280
     viewport_height: int = 720
     health_check_path: str = ""
+    test_account_user: str = ""
+    test_account_password: str = ""
+    clear_test_account: bool = False
     description: str = ""
 
 
@@ -66,6 +69,9 @@ def me(user: User = Depends(get_current_user)):
 def _serialize_project(p: Project, db: Session) -> dict:
     state_info = inspect_storage_state(p.storage_state_path or "", p.base_url)
     has_state = bool(state_info["exists"])
+    test_user = (getattr(p, "test_account_user", "") or "").strip()
+    has_test_pwd = bool((getattr(p, "test_account_password", "") or "").strip())
+    has_test_account = bool(test_user and has_test_pwd)
     return {
         "id": p.id,
         "name": p.name,
@@ -79,6 +85,9 @@ def _serialize_project(p: Project, db: Session) -> dict:
         "storage_state_summary": state_info["summary"],
         "storage_state_remaining_hours": state_info["min_remaining_hours"],
         "health_check_path": getattr(p, "health_check_path", "") or "",
+        "test_account_user": test_user,
+        "has_test_account": has_test_account,
+        "test_account_password_masked": "***" if has_test_pwd else "",
         "description": p.description,
         "case_count": db.query(TestCase).filter(TestCase.project_id == p.id).count(),
         "locator_count": db.query(LocatorElement).filter(LocatorElement.project_id == p.id).count(),
@@ -96,6 +105,9 @@ def list_projects(db: Session = Depends(get_db), user: User = Depends(get_curren
 def create_project(payload: ProjectIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if not payload.name.strip() or not payload.base_url.strip():
         raise AppError("项目名称与目标网址不能为空")
+    test_user = "" if payload.clear_test_account else (payload.test_account_user or "").strip()
+    raw_pwd = (payload.test_account_password or "").strip()
+    test_pwd = "" if (payload.clear_test_account or not test_user or raw_pwd == "***") else raw_pwd
     p = Project(
         owner_id=user.id,
         name=payload.name.strip(),
@@ -104,6 +116,8 @@ def create_project(payload: ProjectIn, db: Session = Depends(get_db), user: User
         viewport_width=max(360, min(3840, payload.viewport_width)),
         viewport_height=max(480, min(2160, payload.viewport_height)),
         health_check_path=(payload.health_check_path or "").strip(),
+        test_account_user=test_user,
+        test_account_password=test_pwd,
         description=payload.description.strip(),
     )
     db.add(p)
@@ -123,6 +137,17 @@ def update_project(project_id: int, payload: ProjectIn, db: Session = Depends(ge
     p.viewport_width = max(360, min(3840, payload.viewport_width))
     p.viewport_height = max(480, min(2160, payload.viewport_height))
     p.health_check_path = (payload.health_check_path or "").strip()
+    if payload.clear_test_account:
+        p.test_account_user = ""
+        p.test_account_password = ""
+    else:
+        new_user = (payload.test_account_user or "").strip()
+        p.test_account_user = new_user
+        new_pwd = (payload.test_account_password or "").strip()
+        if not new_user:
+            p.test_account_password = ""
+        elif new_pwd and new_pwd != "***":
+            p.test_account_password = new_pwd
     p.description = payload.description.strip()
     db.commit()
     return ok_response(_serialize_project(p, db), "项目配置已更新")

@@ -233,7 +233,15 @@ def _build_index_markdown(
         f"| 真实执行数 (`passed/healed/failed/error`) | {reconcile_summary['real_executed_runs']} | 真正进入浏览器执行 pytest 的条数 |",
         f"| 环境拦截跳过数 (`blocked`) | {reconcile_summary['blocked_runs']} | 命中网关/会话门禁，不计入业务失败 |",
         f"| 强制终止/暂停未执行数 (`cancelled/paused`) | {reconcile_summary['cancelled_runs']} | 未执行完成即取消/暂停，按预期无 Allure/脚本 |",
-        f"| 入包物理日志数 (`02_测试运行日志`) | {reconcile_summary['packed_logs']} | 对应现存 `.log` 文件数 |",
+        f"| 入包物理日志数 (`02_测试运行日志`) | {reconcile_summary['packed_logs']} | 对应现存原始 `.log` 文件数 |",
+        f"| 策略滚动淘汰日志数 (`auto_rotated`) | {reconcile_summary['auto_rotated_logs']} | 已按保留策略滚动淘汰（非异常丢失）"
+        + (
+            f"；已生成 {reconcile_summary['packed_fallback_logs']} 份【策略淘汰回溯摘要（由 DB pytest_output 生成，非原始物理日志）】"
+            if reconcile_summary.get("packed_fallback_logs", 0) > 0
+            else ""
+        )
+        + " |",
+        f"| 真实异常缺失日志数 | {reconcile_summary['missing_logs']} | 非策略滚动淘汰且非取消/暂停却缺少物理 `.log` 的异常缺失条数 |",
         f"| 入包 Allure 结果数 (`01_Allure离线报告`) | {reconcile_summary['packed_allure_results']} | 已严格按入包 `run_code` 过滤后现打单文件 HTML |",
         f"| 入包可执行脚本数 (`05_独立可运行测试脚本`) | {reconcile_summary['packed_scripts']} | 均经 AST 自检确认含 `def test_*` 函数（空壳已拦截） |",
         f"| 入包截图文件数 (`03_页面截图`) | {reconcile_summary['packed_screenshots']} | 含真实执行截图及门禁拦截页证据截图 |",
@@ -243,9 +251,15 @@ def _build_index_markdown(
     )
 
     if reconcile_summary["anomalies"]:
-        lines.extend(["### 对账差异明细", ""])
+        lines.extend(["### 对账差异明细（真实异常缺失 / 状态冲突）", ""])
         for anom in reconcile_summary["anomalies"]:
             lines.append(f"- {anom}")
+        lines.append("")
+
+    if reconcile_summary.get("rotated_notices"):
+        lines.extend(["### 策略滚动淘汰日志清单（非异常丢失）", ""])
+        for note in reconcile_summary["rotated_notices"]:
+            lines.append(f"- {note}")
         lines.append("")
 
     if batch_panorama:
@@ -276,6 +290,33 @@ def _build_index_markdown(
         lines.append(
             f"| {idx} | `{row['run_code']}` | {row['source_row_no']} | {row['title']} | `{row['db_status']}` | `{row['failure_category']}` | `{row['allure_status']}` | {row['log_flag']} | {row['script_flag']} | {row['shot_count']} |"
         )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _build_rotated_log_fallback_summary(r: TestRun) -> str:
+    """当物理 .log 已被策略滚动淘汰时，从 DB 既有字段合成透明标注的回溯摘要（绝不伪装成原始物理日志）。"""
+    pytest_out = (r.pytest_output or "").strip()
+    diag = (r.ai_diagnosis or "").strip()
+    advice = (r.doc_revision_advice or "").strip()
+    if not (pytest_out or diag or advice):
+        return ""
+    lines = [
+        "【策略淘汰回溯摘要（由 DB pytest_output 生成，非原始物理日志）】",
+        "========================================================================",
+        f"运行编号：{r.run_code}",
+        f"批次号：{r.batch_id or '-'}",
+        f"DB 终态：{r.status} ｜ 五维归因：{r.failure_category} ｜ 耗时：{round(r.duration_sec or 0.0, 2)}s",
+        f"执行时间（北京时间）：{format_bj_str(r.executed_at)}",
+        "淘汰说明：原始物理 .log 文件已按系统滚动保留策略（cleanup_reason=auto_rotated）自动清理，本文件仅根据数据库持久化记录汇总生成，供审计回溯参考。",
+        "========================================================================",
+    ]
+    if diag:
+        lines.extend(["", "--- [DB 持久化根因诊断详情] ---", diag])
+    if advice:
+        lines.extend(["", "--- [DB 持久化修订/处理建议] ---", advice])
+    if pytest_out:
+        lines.extend(["", "--- [DB 持久化 pytest_output 节选] ---", pytest_out])
     lines.append("")
     return "\n".join(lines)
 
@@ -411,15 +452,30 @@ def build_feedback_zip(
         # 预先扫描日志、截图与可执行脚本状态，用于对账校验与逐条索引
         reconcile_rows: List[Dict[str, Any]] = []
         anomalies: List[str] = []
+        rotated_notices: List[str] = []
         packed_logs_cnt = 0
+        packed_fallback_cnt = 0
+        auto_rotated_logs_cnt = 0
+        missing_logs_cnt = 0
         packed_shots_cnt = 0
         packed_scripts_cnt = 0
 
         valid_scripts_cache: Dict[int, Tuple[str, str, int]] = {}  # run_id -> (fname, code, test_cnt)
+        rotated_fallback_cache: Dict[int, Tuple[str, str]] = {}  # run_id -> (fname, content)
         valid_shots_cache: Dict[int, List[Path]] = {}
 
         for r in runs:
-            log_ok = bool(r.log_entry and r.log_entry.file_exists and Path(r.log_entry.file_path).exists())
+            log_entry = r.log_entry
+            log_ok = bool(log_entry and log_entry.file_exists and Path(log_entry.file_path).exists())
+            cleanup_reason = (log_entry.cleanup_reason if log_entry else "") or ""
+            is_auto_rotated = bool((not log_ok) and cleanup_reason == "auto_rotated")
+            is_manual_cleaned = bool((not log_ok) and cleanup_reason == "manual_cleaned")
+
+            if options.get("include_test_log", True) and is_auto_rotated:
+                fb_text = _build_rotated_log_fallback_summary(r)
+                if fb_text:
+                    rotated_fallback_cache[r.id] = (f"{r.run_code}_策略淘汰回溯摘要.txt", fb_text)
+
             al_info = matched_allure_map.get(r.run_code)
             al_status = al_info["allure_status"] if al_info else "无"
 
@@ -458,10 +514,23 @@ def build_feedback_zip(
                 else:
                     script_flag = "跳过（0 个 test 函数）"
 
-            # 一致性对账异常判定（cancelled/paused/pending 按预期可无日志和 Allure）
+            # 一致性对账异常判定（cancelled/paused/pending 按预期可无日志和 Allure；auto_rotated 为策略滚动淘汰，不作为异常丢失告警）
             if r.status not in ("cancelled", "paused", "pending"):
                 if options.get("include_test_log", True) and not log_ok:
-                    anomalies.append(f"`{r.run_code}`（DB={r.status}）缺少物理日志文件")
+                    if is_auto_rotated:
+                        auto_rotated_logs_cnt += 1
+                        if r.id in rotated_fallback_cache:
+                            rotated_notices.append(
+                                f"`{r.run_code}`（DB={r.status}）：物理 `.log` 已按策略滚动淘汰（`auto_rotated`，非异常丢失）；已生成 `{rotated_fallback_cache[r.id][0]}` —— 【策略淘汰回溯摘要（由 DB pytest_output 生成，非原始物理日志）】"
+                            )
+                        else:
+                            rotated_notices.append(
+                                f"`{r.run_code}`（DB={r.status}）：物理 `.log` 已按策略滚动淘汰（`auto_rotated`，非异常丢失），DB 无可用回溯输出。"
+                            )
+                    else:
+                        missing_logs_cnt += 1
+                        reason_tag = "物理日志已被手动清理" if is_manual_cleaned else "物理日志真实异常缺失"
+                        anomalies.append(f"`{r.run_code}`（DB={r.status}）{reason_tag}（非策略滚动淘汰）")
                 if options.get("include_allure_offline", True) and not al_info:
                     anomalies.append(f"`{r.run_code}`（DB={r.status}）缺少对应的 Allure 结果文件")
                 if al_info:
@@ -473,6 +542,22 @@ def build_feedback_zip(
             elif al_info and al_status in ("passed", "failed", "broken"):
                 anomalies.append(f"`{r.run_code}` 状态冲突：DB={r.status} 但 Allure 已记录终态={al_status}")
 
+            if not options.get("include_test_log", True):
+                log_flag_val = "未勾选"
+            elif log_ok:
+                log_flag_val = "已入包（原始 .log）"
+            elif is_auto_rotated:
+                if r.id in rotated_fallback_cache:
+                    log_flag_val = "策略滚动淘汰（非异常丢失）；附【策略淘汰回溯摘要（由 DB pytest_output 生成，非原始物理日志）】"
+                else:
+                    log_flag_val = "策略滚动淘汰（非异常丢失）"
+            elif r.status in ("cancelled", "paused", "pending"):
+                log_flag_val = "跳过（未执行）"
+            elif is_manual_cleaned:
+                log_flag_val = "异常缺失（已手动清理）"
+            else:
+                log_flag_val = "真实异常缺失"
+
             reconcile_rows.append(
                 {
                     "run_code": r.run_code,
@@ -481,7 +566,7 @@ def build_feedback_zip(
                     "db_status": r.status,
                     "failure_category": r.failure_category,
                     "allure_status": al_status,
-                    "log_flag": "已入包" if (options.get("include_test_log") and log_ok) else ("未勾选" if not options.get("include_test_log") else "缺失"),
+                    "log_flag": log_flag_val,
                     "script_flag": script_flag if options.get("include_standalone_scripts") else "未勾选",
                     "shot_count": len(shots) if options.get("include_screenshots") else 0,
                 }
@@ -512,19 +597,37 @@ def build_feedback_zip(
             else:
                 section_status["01_Allure离线报告"] = "用户未勾选此项"
 
-            # 2. 详细测试日志 .log
+            # 2. 详细测试日志 .log（以及被策略滚动淘汰后的 DB 回溯摘要）
             if options.get("include_test_log"):
                 for r in runs:
                     if r.log_entry and r.log_entry.file_exists and Path(r.log_entry.file_path).exists():
                         arc = f"02_测试运行日志/{r.run_code}.log"
                         zf.write(r.log_entry.file_path, arcname=arc)
                         packed_logs_cnt += 1
+                    elif r.id in rotated_fallback_cache:
+                        fb_name, fb_text = rotated_fallback_cache[r.id]
+                        arc = f"02_测试运行日志/{fb_name}"
+                        zf.writestr(arc, fb_text.encode("utf-8"))
+                        packed_fallback_cnt += 1
+                        included_notes.append(
+                            f"[已包含] {arc} 【策略淘汰回溯摘要（由 DB pytest_output 生成，非原始物理日志）】"
+                        )
                     else:
-                        reason = "记录已取消未启动执行" if r.status == "cancelled" else "已超限滚动淘汰或手动清理"
+                        if r.status in ("cancelled", "paused", "pending"):
+                            reason = "记录已取消或暂停未完成执行"
+                        elif r.log_entry and r.log_entry.cleanup_reason == "auto_rotated":
+                            reason = "已按策略滚动淘汰（auto_rotated，非异常丢失）且 DB 无可用回溯输出"
+                        else:
+                            reason = "物理日志缺失或已被手动清理"
                         skipped_notes.append(f"[已跳过] {r.run_code} 的测试日志（{reason}）")
-                if packed_logs_cnt:
-                    section_status["02_测试运行日志"] = f"已包含 {packed_logs_cnt} 个 `.log` 文件"
-                    included_notes.append(f"[已包含] 02_测试运行日志（共 {packed_logs_cnt} 个 .log）")
+                if packed_logs_cnt or packed_fallback_cnt:
+                    parts = []
+                    if packed_logs_cnt:
+                        parts.append(f"{packed_logs_cnt} 个原始 `.log` 文件")
+                        included_notes.append(f"[已包含] 02_测试运行日志（共 {packed_logs_cnt} 个原始 .log）")
+                    if packed_fallback_cnt:
+                        parts.append(f"{packed_fallback_cnt} 份【策略淘汰回溯摘要（由 DB pytest_output 生成，非原始物理日志）】")
+                    section_status["02_测试运行日志"] = "已包含 " + " + ".join(parts)
                 else:
                     section_status["02_测试运行日志"] = "本批无现存日志文件"
             else:
@@ -668,11 +771,15 @@ def build_feedback_zip(
                 "blocked_runs": sum(1 for r in runs if r.status == "blocked"),
                 "cancelled_runs": sum(1 for r in runs if r.status in ("cancelled", "paused", "interrupted")),
                 "packed_logs": packed_logs_cnt,
+                "packed_fallback_logs": packed_fallback_cnt,
+                "auto_rotated_logs": auto_rotated_logs_cnt,
+                "missing_logs": missing_logs_cnt,
                 "packed_allure_results": len(matched_allure_map) if options.get("include_allure_offline") else 0,
                 "packed_scripts": packed_scripts_cnt,
                 "packed_screenshots": packed_shots_cnt,
                 "reconcile_ok": len(anomalies) == 0,
                 "anomalies": anomalies,
+                "rotated_notices": rotated_notices,
             }
             zf.writestr(
                 "00_索引.md",

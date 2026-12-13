@@ -34,6 +34,7 @@ class StartRunIn(BaseModel):
     healing_enabled: bool = True
     auto_reset_mall: bool = False
     preflight_check: bool = True
+    concurrency: int = 3
 
 
 class StopRunIn(BaseModel):
@@ -161,8 +162,11 @@ def start_runs(payload: StartRunIn, db: Session = Depends(get_db), user: User = 
             healing_enabled=payload.healing_enabled,
             auto_reset_mall=payload.auto_reset_mall,
             preflight_check=payload.preflight_check,
+            concurrency=payload.concurrency,
         )
-        return ok_response(res, f"已启动 {res['count']} 条测试用例顺序串行执行")
+        c_val = res.get("concurrency", 1)
+        mode_desc = f"智能读写分离调度（只读 {c_val} 并发 / 写操作串行）" if c_val > 1 else "顺序串行执行"
+        return ok_response(res, f"已启动 {res['count']} 条测试用例（{mode_desc}）")
     except Exception as exc:
         raise AppError(str(exc), code=400)
 

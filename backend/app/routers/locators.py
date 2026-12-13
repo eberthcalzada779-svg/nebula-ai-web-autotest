@@ -2,7 +2,7 @@
 
 import io
 import json
-from typing import Optional
+from typing import List, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, UploadFile, File, Query
@@ -31,6 +31,10 @@ class LocatorIn(BaseModel):
     locator_type: str = "testid"
     locator_value: str
     description: str = ""
+
+
+class BatchDeleteLocatorsIn(BaseModel):
+    locator_ids: List[int]
 
 
 @router.get("")
@@ -109,14 +113,67 @@ def update_locator(locator_id: int, payload: LocatorIn, db: Session = Depends(ge
     return ok_response({"id": el.id}, "定位元素已更新（原始上传文档保持只读未修改）")
 
 
+@router.post("/batch-delete")
+def batch_delete_locators(
+    payload: BatchDeleteLocatorsIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """批量删除选中的定位元素条目（仅删除库内记录，原始上传文档保持 100% 只读不变）。"""
+    ids = list(dict.fromkeys([int(i) for i in (payload.locator_ids or []) if i]))
+    if not ids:
+        raise AppError("请至少勾选一条待删除的定位元素", code=400)
+    rows = db.query(LocatorElement).filter(LocatorElement.id.in_(ids)).all()
+    if not rows:
+        return ok_response({"deleted_count": 0}, "未找到可删除的定位元素")
+    affected_pids = {r.project_id for r in rows}
+    deleted = db.query(LocatorElement).filter(LocatorElement.id.in_(ids)).delete(synchronize_session=False)
+    for pid in affected_pids:
+        db.query(TestCase).filter(TestCase.project_id == pid, TestCase.script_code != "").update(
+            {TestCase.script_stale: True}, synchronize_session=False
+        )
+    db.commit()
+    return ok_response(
+        {"deleted_count": int(deleted)},
+        f"已批量删除 {deleted} 条定位元素（原始上传文档保持只读未修改）",
+    )
+
+
+@router.delete("/clear")
+def clear_project_locators(
+    project_id: int = Query(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """一键清空指定项目的全部库内定位元素（原始上传文档保持 100% 只读不变）。"""
+    deleted = (
+        db.query(LocatorElement)
+        .filter(LocatorElement.project_id == project_id)
+        .delete(synchronize_session=False)
+    )
+    if deleted:
+        db.query(TestCase).filter(TestCase.project_id == project_id, TestCase.script_code != "").update(
+            {TestCase.script_stale: True}, synchronize_session=False
+        )
+    db.commit()
+    return ok_response(
+        {"deleted_count": int(deleted), "project_id": project_id},
+        f"已清空该项目全部 {deleted} 条库内定位元素（原始上传文档保持只读未修改）",
+    )
+
+
 @router.delete("/{locator_id}")
 def delete_locator(locator_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     el = db.query(LocatorElement).filter(LocatorElement.id == locator_id).first()
     if not el:
         raise AppError("定位元素不存在", code=404)
+    pid = el.project_id
     db.delete(el)
+    db.query(TestCase).filter(TestCase.project_id == pid, TestCase.script_code != "").update(
+        {TestCase.script_stale: True}, synchronize_session=False
+    )
     db.commit()
-    return ok_response({"deleted_id": locator_id}, "定位元素已删除")
+    return ok_response({"deleted_id": locator_id}, "定位元素已删除（原始上传文档保持只读未修改）")
 
 
 @router.post("/upload")

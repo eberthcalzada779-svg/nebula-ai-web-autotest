@@ -12,7 +12,8 @@ import time
 import uuid
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
 
@@ -25,10 +26,17 @@ from ..config import (
 from ..database import SessionLocal
 from ..models import Project, TestCase, TestRun, HealingLog, UploadedDocument
 from ..core_utils import get_setting_int, now_bj_str
-from .ast_guard import validate_script_ast
+from .ast_guard import validate_script_ast, validate_heal_patch_integrity
 from .dom_extractor import probe_urls_dom
 from .llm_provider import get_active_llm_provider
-from .script_generator import generate_case_and_script, ScriptValidationError
+from .locator_manager import match_project_locators
+from .script_generator import (
+    generate_case_and_script,
+    ScriptValidationError,
+    compact_locators_for_prompt,
+    compact_dom_for_prompt,
+    is_stateful_write_case,
+)
 from .log_manager import create_run_log, append_log_line, append_structured_diagnosis_footer
 from .allure_service import generate_online_allure_report, write_allure_metadata
 from .mall_sandbox import mall_sandbox_service
@@ -62,6 +70,241 @@ def enforce_run_status_invariants(run: TestRun) -> None:
         run.failure_category = "env_blocked"
     if run.status == "blocked":
         run.progress_percent = 0
+
+
+def _compact_pytest_output(output: str, max_chars: int = 12000) -> str:
+    """
+    第 77 项决策：日志保真防截断。
+    先折叠 Playwright 超长 Aria snapshot 树（每段仅保留前 4 行摘要），
+    再在超出 max_chars 时保头 60%（完整保留 FAILURES 与真实异常堆栈）+ 保尾 35%（保留 short test summary），
+    彻底杜绝原有 output[-12000:] 把真正 AssertionError 截丢只剩页脚的顽疾。
+    """
+    if not output:
+        return ""
+    lines = output.splitlines()
+    filtered: List[str] = []
+    aria_skipped = 0
+    in_aria = False
+    for ln in lines:
+        stripped = ln.strip()
+        if "Aria snapshot:" in stripped:
+            in_aria = True
+            aria_skipped = 0
+            filtered.append(ln)
+            continue
+        if in_aria and re.match(r"^E\s+-\s+", stripped):
+            aria_skipped += 1
+            if aria_skipped <= 4:
+                filtered.append(ln)
+            elif aria_skipped == 5:
+                filtered.append("E     ... (已折叠超长 Playwright Aria snapshot，完整保留核心报错堆栈) ...")
+            continue
+        if in_aria and not re.match(r"^E\s+-\s+", stripped):
+            in_aria = False
+            aria_skipped = 0
+        filtered.append(ln)
+    joined = "\n".join(filtered)
+    if len(joined) <= max_chars:
+        return joined
+    head_len = int(max_chars * 0.60)
+    tail_len = int(max_chars * 0.35)
+    return joined[:head_len] + "\n\n... [中间冗余输出已折叠以保留首尾真实错误堆栈] ...\n\n" + joined[-tail_len:]
+
+
+def _is_healable_locator_failure(output: str, timed_out: bool) -> bool:
+    """
+    第 77 项决策 & V3.9 收窄：精准判定是否属于可触发 AI 定位自愈的“纯定位/交互层失效”。
+    - 放行：strict mode violation、resolved to hidden、Actual value: hidden、element is not visible、
+      intercepts pointer events、Error: element(s) not found、非法混合 CSS 选择器解析错误；
+    - 放行定位等待超时（waiting for locator / Locator.* Timeout）；
+    - 明确排除纯 Page.expect_response / wait_for_url / wait_for_load_state 超时（除非调用栈明确源于 locator./get_by_）；
+    - 严格拦截真实业务断言失败（Page URL / title / text / value / count / 状态码 / checkValidity），绝不进入自愈洗白缺陷。
+    """
+    if timed_out or not output:
+        return False
+    concise = _compact_pytest_output(output, max_chars=8000)
+    # 若属于明确的定位/交互层机械错误，直接放行进入高可信自愈（后续仍有 AST 断言守恒护栏把关）
+    explicit_locator_markers = (
+        "strict mode violation",
+        "resolved to hidden",
+        "Actual value: hidden",
+        "element is not visible",
+        "intercepts pointer events",
+        "Error: element(s) not found",
+        "while parsing css selector",
+    )
+    if any(mk in concise for mk in explicit_locator_markers):
+        return True
+
+    # 业务值断言失败严禁进入自愈
+    biz_assert_markers = (
+        "Page URL expected",
+        "Page title expected",
+        "Locator expected to have Value",
+        "Locator expected to contain text",
+        "Locator expected to have text",
+        "Locator expected to have count",
+        "Locator expected to have class",
+        "Locator expected to have attribute",
+        "checkValidity",
+        "AssertionError:",
+    )
+    if any(mk in concise for mk in biz_assert_markers):
+        return False
+
+    concise_low = concise.lower()
+    page_wait_markers = (
+        "expect_response",
+        'waiting for event "response"',
+        "waiting for event 'response'",
+        "page.expect_response",
+        "wait_for_url",
+        "page.wait_for_url",
+        "waiting for navigation",
+        "wait_for_load_state",
+        "page.wait_for_load_state",
+        "waiting for load state",
+    )
+    if any(mk in concise_low for mk in page_wait_markers):
+        has_locator_origin = (
+            "waiting for locator(" in concise_low
+            or bool(re.search(r"\bLocator\.\w+:\s*Timeout", concise))
+            or bool(re.search(r"^E\s+.*(?:locator\.|get_by_).*Timeout", concise, re.M | re.I))
+        )
+        if not has_locator_origin:
+            return False
+
+    return "TimeoutError" in concise or "waiting for locator" in concise
+
+
+def _infer_fallback_category_when_not_blocked(output: str) -> str:
+    """当 LLM 误报 env_blocked 但日志无物理拦截证据时，基于真实异常特征做确定性纠偏归因。"""
+    low = (output or "").lower()
+    if any(
+        k in low
+        for k in (
+            "element(s) not found",
+            "strict mode violation",
+            "resolved to hidden",
+            "actual value: hidden",
+            "intercepts pointer events",
+            "waiting for locator",
+        )
+    ):
+        return "locator_doc_error"
+    if any(
+        k in low
+        for k in (
+            "err_connection_refused",
+            "err_name_not_resolved",
+            "net::err_",
+            "看门狗熔断",
+            "硬超时看门狗",
+        )
+    ):
+        return "env_error"
+    return "case_doc_error"
+
+
+def _compact_balanced_dom_for_heal(
+    dom_elements: List[Dict[str, Any]],
+    error_excerpt: str,
+    failed_loc: str,
+    ctx_text: str,
+    max_items: int = 50,
+) -> List[Dict[str, Any]]:
+    """
+    多 URL DOM 均衡分配：当探测了多个页面（如首页 '/' + 子页 '/search/...'）时，
+    按页面分组配额蒸馏，优先保障报错堆栈关联路径与非首页目标子页的节点不被首页上百节点挤出 Top 50。
+    """
+    if not dom_elements:
+        return []
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for el in dom_elements:
+        gkey = str(el.get("requested_url") or el.get("view_name") or "__default__")
+        groups.setdefault(gkey, []).append(el)
+
+    if len(groups) <= 1:
+        return compact_dom_for_prompt(dom_elements, max_items=max_items, ctx_text=ctx_text)
+
+    err_low = (error_excerpt or "").lower()
+    loc_low = (failed_loc or "").lower()
+    err_paths = set(re.findall(r"/[a-z0-9_\-./]+", err_low))
+
+    scored_groups: List[Tuple[int, str, List[Dict[str, Any]]]] = []
+    for gkey, els in groups.items():
+        g_path = "/"
+        try:
+            g_path = (urlparse(gkey).path or "/").lower()
+        except Exception:
+            g_path = "/"
+        is_home = g_path in ("/", "") and gkey.startswith(("http://", "https://", "/"))
+        weight = 1 if is_home else 3
+        if g_path not in ("/", "") and (g_path in err_low or any(ep in g_path or g_path in ep for ep in err_paths if len(ep) > 2)):
+            weight += 4
+        if loc_low and any(
+            loc_low in str(e.get("suggested_locator") or "").lower()
+            or loc_low in str(e.get("text") or "").lower()
+            or loc_low in str(e.get("id") or "").lower()
+            or loc_low in str(e.get("href") or "").lower()
+            for e in els
+        ):
+            weight += 3
+        scored_groups.append((weight, gkey, els))
+
+    total_weight = sum(w for w, _, _ in scored_groups) or 1
+    out: List[Dict[str, Any]] = []
+    seen_sigs = set()
+    remaining_groups = list(scored_groups)
+    # 先按权重分配最小保障配额，再把未用完配额补给其余页面
+    allocs: List[Tuple[str, List[Dict[str, Any]], int]] = []
+    for w, gkey, els in remaining_groups:
+        quota = max(6, min(len(els), int(round(max_items * (w / total_weight)))))
+        allocs.append((gkey, els, quota))
+
+    for _, els, quota in allocs:
+        part = compact_dom_for_prompt(els, max_items=quota, ctx_text=ctx_text)
+        for item in part:
+            sig = (item.get("tag"), item.get("id"), item.get("testid"), item.get("name"), item.get("text"), item.get("href"))
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                out.append(item)
+
+    if len(out) < max_items:
+        # 从高权重非首页组补充剩余配额
+        for _, gkey, els in sorted(scored_groups, key=lambda x: -x[0]):
+            if len(out) >= max_items:
+                break
+            extra_part = compact_dom_for_prompt(els, max_items=max_items, ctx_text=ctx_text)
+            for item in extra_part:
+                sig = (item.get("tag"), item.get("id"), item.get("testid"), item.get("name"), item.get("text"), item.get("href"))
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    out.append(item)
+                    if len(out) >= max_items:
+                        break
+    return out[:max_items]
+
+
+def _extract_error_lineno_and_locator(error_output: str) -> Tuple[int, str]:
+    """提取最近报错的测试脚本行号与失效定位器表达式，供 2 轮渐进式自愈判断是否有效推进。"""
+    concise = _extract_concise_pytest_error(error_output, max_chars=2400)
+    lineno = 0
+    for m_ln in re.finditer(r"([^\s/\\:]+\.py):(\d+):", concise):
+        fname = m_ln.group(1).lower()
+        if fname in ("conftest.py", "test_helpers.py"):
+            continue
+        if fname.startswith("test_") or lineno == 0:
+            lineno = int(m_ln.group(2))
+    failed_loc = ""
+    m_loc = re.search(
+        r"(?:locator|get_by_test_id|get_by_text|get_by_placeholder|get_by_label)\((['\"])([^'\"]+)\1"
+        r"|get_by_role\((['\"])([^'\"]+)\3[^)]*\)",
+        concise,
+    )
+    if m_loc:
+        failed_loc = m_loc.group(2) or m_loc.group(4) or m_loc.group(0) or ""
+    return lineno, failed_loc
 
 
 def _extract_concise_pytest_error(output: str, max_chars: int = 2400) -> str:
@@ -114,6 +357,7 @@ _TEST_HELPERS_TEMPLATE = (
 # 平台公共 pytest conftest.py 模板（注入隔离 BrowserContext、防验证码假阳性自动守卫、Allure 优先级/模块标签、自动截图）
 _CONFTEST_TEMPLATE = (
     r'''import os
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
@@ -190,7 +434,8 @@ def page(request):
             yield pg
         finally:
             try:
-                shot_name = f"{request.node.name}_final.png"
+                safe_node_name = re.sub(r'[\\/:*?"<>|\[\]\s]+', "_", str(request.node.name or "case")).strip("_")[:120] or "case"
+                shot_name = f"{safe_node_name}_final.png"
                 shot_path = shot_dir / shot_name
                 pg.screenshot(path=str(shot_path), full_page=True)
                 allure.attach.file(str(shot_path), name="最终页面截图", attachment_type=allure.attachment_type.PNG)
@@ -204,15 +449,21 @@ def page(request):
 '''
 )
 
-PROMPT_HEAL_SYSTEM = """你是 Playwright 自动化脚本定位自愈专家。
-严禁篡改原脚本的业务断言逻辑（expect 预期内容不可删除或放宽），仅根据最新实时 DOM 对失效的定位表达式或交互方式做最小化替换！
+PROMPT_HEAL_SYSTEM = """你是 Playwright 自动化脚本定位自愈专家（v2.2 通用精准版）。
+【绝对红线 — 严禁洗白真实缺陷】：
+- 严禁删除、减少或放宽原脚本的任何业务断言（`assert` 与 `expect(...)` 总数及 URL/标题/文本/数值/数量断言数不得减少！平台会用确定性 Python AST 代码级校验，违者直接一票否决）；
+- 严禁新增 `pytest.skip`、`pytest.xfail`、`assert True`、恒真正则（如 `to_have_url(re.compile(".*"))`）、或新增 `try/except` 吞掉断言异常，也严禁将原断言移入新增 `if` 条件分支；
+- 仅允许根据最新实时 DOM 与精选定位库对失效的定位表达式、作用域或交互方式做最小化修复！
 特别注意：
-1. 若最新实时 DOM 属于网关安全验证/验证码拦截页（如仅包含 #refresh/#retry/#done 或标题“安全验证”），必须返回 `"can_heal": false` 并在 `heal_reason` 中说明命中安全验证拦截，严禁编造补丁！
-2. 严禁使用 `page.wait_for_response()`、`page.expect_navigation()`、`expect(context)`、`expect(response).to_have_status()` 等非法或已废弃 Playwright Python API。
+1. 若最新实时 DOM 属于网关安全验证/验证码拦截页（如仅包含 #refresh/#retry/#done 或标题“安全验证”），必须返回 `"can_heal": false` 并在 `heal_reason` 中说明命中拦截，严禁编造补丁！
+2. 严禁使用 `page.wait_for_response()`、`page.expect_navigation()`、`expect(context)`、`expect(response).to_have_status()` 或混合 `CSS, text=...` 非法选择器，且严禁写 `try: from test_helpers import ... except ImportError:`（直接顶层导入即可）。
 3. 针对高频定位器报错的最小化修复原则：
-   - strict mode violation（匹配多个元素）：限定到更精确的父表单/容器，或追加 `:visible` / `.first`；
-   - resolved to hidden（命中折叠/隐藏菜单副本）：改用 `:visible` 定位可见入口或先对触发菜单执行 `.hover()`；
-   - intercepts pointer events（样式覆盖层遮挡复选框/按钮）：改用 `.check(force=True)` / `.click(force=True)` 或点击其关联可见 `label`。
+   - element(s) not found：优先从 `user_locators_priority` 与 `realtime_dom_elements` 中选取真实存在的高匹配定位器替换，若需先展开折叠菜单或切换 iframe 请补充前置交互；
+   - strict mode violation / resolved to hidden / Actual value: hidden（多节点冲突或命中折叠/隐藏副本）：
+     * 请排查**整份脚本文件**中的所有同类裸选择器，批量追加 `:visible` 过滤或使用 `from test_helpers import visible_first`（`visible_first(locator)`），避免仅修当前行而导致后续步骤继续踩中隐藏副本；
+     * 若元素带 `expand_by: "click"` 请用 `.click()` 展开（而非 `.hover()`）；若带 `reveal_trigger_hint` 则先操作对应父级触发器使隐藏节点显形；
+   - intercepts pointer events（透明/兄弟覆盖层遮挡控件，如自定义单选框、复选框或样式化按钮）：优先对目标控件执行 `.click(force=True)` / `.check(force=True)`，或改为点击其关联可见 `label` / 外层包装容器；
+   - 点击新标签页链接（`target="_blank"`）：使用 `from test_helpers import click_and_follow` 并将 `link.click()` 改为 `page = click_and_follow(page, link)`。
 4. 绝不修改用户原始上传文档，请输出清晰中文说明供写入测试日志，告诉用户原文档如何手工修订。
 严格返回 JSON：
 {
@@ -224,17 +475,17 @@ PROMPT_HEAL_SYSTEM = """你是 Playwright 自动化脚本定位自愈专家。
   "doc_revision_advice": "给用户手工修改原始定位文档的具体建议"
 }"""
 
-PROMPT_DIAG_SYSTEM = """你是自动化测试失败根因归因专家。根据执行日志、错误堆栈与步骤信息，严格按以下优先级归类（必须先排除前序项再归类后序项）：
-1. env_blocked（命中网关安全验证/验证码拦截/未配置有效登录态/会话过期跳登录页 —— 只要输出出现安全验证或 captcha，严禁归类为 site_bug 或 locator_doc_error！）
-2. env_error（网络不可达/目标地址 404/硬超时熔断/API 限流异常）
-3. locator_doc_error（定位元素文档错误或页面元素已失效）
-4. case_doc_error（测试用例编写错误：步骤/前置/参数异常，或脚本 API 误用/静态校验失败）
-5. site_bug（被测网站真实功能缺陷：仅在确认已进入真实业务页且定位成功、但业务断言失败时才可归类为此项）
+PROMPT_DIAG_SYSTEM = """你是自动化测试失败根因归因专家。根据执行日志、真实错误堆栈与用例预期，严格按以下优先级与物理证据规则归类：
+1. env_blocked（【严格物理证据制】仅当日志中明确出现 `[ENV_BLOCKED]`、网关安全验证/人机验证码拦截页 `/__ngx_captcha/`，或实际访问受保护页被物理重定向到了 `/login` 登录页时，才允许归类为此项！严禁因为普通 TimeoutError、HTTP 302 搜索重定向、元素未找到或 URL 未跳转而凭空猜测为 env_blocked！）
+2. env_error（网络不可达/连接拒绝/看门狗硬超时熔断/API 限流异常）
+3. locator_doc_error（定位元素文档错误、元素不存在 element(s) not found、strict mode 冲突、元素被隐藏或被样式遮挡）
+4. case_doc_error（测试用例编写或脚本逻辑错误：前置数据未准备、步骤/参数/编码契约不符、Playwright API 或选择器语法误用）
+5. site_bug（被测网站真实功能缺陷：已进入真实业务页且元素定位交互成功，但站点实际业务行为/返回值违背正确需求预期）
 严格返回 JSON：
 {
   "failure_category": "env_blocked | env_error | locator_doc_error | case_doc_error | site_bug",
-  "diagnosis": "简明中文根因诊断",
-  "doc_revision_advice": "给用户修改原文档、补充登录态或反馈开发的具体建议（注明未修改原文档）"
+  "diagnosis": "简明中文根因诊断（必须基于日志真实报错，严禁编造未出现的验证码拦截）",
+  "doc_revision_advice": "给用户修改原文档、补充前置数据或反馈开发的具体建议（注明未修改原文档）"
 }"""
 
 
@@ -255,16 +506,39 @@ def _kill_process_tree(pid: int) -> None:
         pass
 
 
+_DB_WRITE_LOCK = threading.RLock()
+
+
 class ExecutionCoordinator:
     """线程安全的全局任务控制中心：支持优雅停止、强制终止、断点续跑与急救清理残留浏览器。"""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._gen_db_lock = threading.Lock()
+        self._gen_db_lock = _DB_WRITE_LOCK
+        self._db_lock = _DB_WRITE_LOCK
+        self._allure_merge_lock = threading.Lock()
         self._stop_flags: Dict[str, str] = {}  # batch_id -> "graceful" | "force"
         self._active_procs: Dict[int, subprocess.Popen] = {}  # run_id -> Popen
         self._batch_threads: Dict[str, threading.Thread] = {}
         self._batch_progress: Dict[str, Dict[str, Any]] = {}  # batch_id -> phase/gen progress
+
+    def _db_commit(self, db: Session) -> None:
+        """统一受锁 SQLite 提交，防止并发只读 Worker 或预生成线程写入时触发 database is locked。"""
+        with self._db_lock:
+            db.commit()
+
+    def _merge_allure_to_suite(self, run_results_dir: Path, suite_results_dir: Path) -> None:
+        """并发安全合并：将单个 run 独立目录中已打好标签的 Allure 结果与附件原子拷贝至批次总目录。"""
+        if not run_results_dir or not suite_results_dir or run_results_dir == suite_results_dir:
+            return
+        with self._allure_merge_lock:
+            suite_results_dir.mkdir(parents=True, exist_ok=True)
+            for item in run_results_dir.iterdir():
+                if item.is_file():
+                    try:
+                        shutil.copy2(item, suite_results_dir / item.name)
+                    except Exception:
+                        pass
 
     def get_batch_phase(self, batch_id: str) -> Dict[str, Any]:
         with self._lock:
@@ -311,7 +585,7 @@ class ExecutionCoordinator:
         for r in stale:
             r.status = "cancelled"
             r.current_step = "已通过急救按钮强制中止"
-        db.commit()
+        self._db_commit(db)
         return {"killed_subprocesses": killed, "cancelled_runs": len(stale)}
 
     def kill_run_if_active(self, run_id: int) -> bool:
@@ -339,9 +613,11 @@ class ExecutionCoordinator:
         auto_reset_mall: bool = False,
         existing_batch_id: str = "",
         preflight_check: bool = True,
+        concurrency: int = 3,
     ) -> Dict[str, Any]:
-        """创建单条或批量串行执行任务（保序去重 + 批跑前会话门禁 + 合并套件级 Allure 报告），异步后台拉起。"""
+        """创建单条或批量执行任务（保序去重 + 批跑前会话门禁 + 读写智能分离并发调度 + 合并套件级 Allure 报告），异步后台拉起。"""
         ensure_directories()
+        effective_conc = max(1, min(4, int(concurrency or 1)))
         # P1-9：批次启动时对 case_ids 保序去重，避免重复执行
         dedup_case_ids: List[int] = []
         seen_cids = set()
@@ -370,7 +646,7 @@ class ExecutionCoordinator:
                 run_code=run_code,
                 status="pending",
                 progress_percent=0,
-                current_step="已加入串行队列，等待执行",
+                current_step=f"已加入执行队列（只读并发={effective_conc}/写操作串行）",
                 slow_mo_ms=int(slow_mo_ms),
                 cooldown_sec=max(0.0, min(10.0, float(cooldown_sec))),
                 headless=bool(headless),
@@ -383,16 +659,17 @@ class ExecutionCoordinator:
 
         if not created_runs:
             raise ValueError("未找到任何有效的待执行测试用例")
-        db.commit()
+        self._db_commit(db)
 
         run_ids = [r.id for r in created_runs]
-        self._launch_worker(batch_id, run_ids, is_batch, preflight_check=preflight_check)
+        self._launch_worker(batch_id, run_ids, is_batch, preflight_check=preflight_check, concurrency=effective_conc)
         return {
             "batch_id": batch_id,
             "run_ids": run_ids,
             "run_codes": [r.run_code for r in created_runs],
             "count": len(run_ids),
             "preflight_check": bool(preflight_check),
+            "concurrency": effective_conc,
         }
 
     def resume_batch(self, db: Session, batch_id: str) -> Dict[str, Any]:
@@ -408,17 +685,24 @@ class ExecutionCoordinator:
         for r in runs:
             r.status = "pending"
             r.current_step = "断点续跑已重新入队"
-        db.commit()
+        self._db_commit(db)
         run_ids = [r.id for r in runs]
-        self._launch_worker(batch_id, run_ids, is_batch=True, preflight_check=True)
+        self._launch_worker(batch_id, run_ids, is_batch=True, preflight_check=True, concurrency=3)
         return {"batch_id": batch_id, "resumed_run_ids": run_ids, "count": len(run_ids)}
 
-    def _launch_worker(self, batch_id: str, run_ids: List[int], is_batch: bool, preflight_check: bool = True) -> None:
+    def _launch_worker(
+        self,
+        batch_id: str,
+        run_ids: List[int],
+        is_batch: bool,
+        preflight_check: bool = True,
+        concurrency: int = 3,
+    ) -> None:
         with self._lock:
             self._stop_flags.pop(batch_id, None)
             t = threading.Thread(
                 target=self._run_batch_thread,
-                args=(batch_id, run_ids, is_batch, preflight_check),
+                args=(batch_id, run_ids, is_batch, preflight_check, max(1, min(4, int(concurrency or 1)))),
                 daemon=True,
                 name=f"runner-{batch_id}",
             )
@@ -607,12 +891,23 @@ class ExecutionCoordinator:
                 fixed += 1
 
         if fixed:
-            db.commit()
+            with _DB_WRITE_LOCK:
+                db.commit()
         return fixed
 
-    def _run_batch_thread(self, batch_id: str, run_ids: List[int], is_batch: bool, preflight_check: bool = True) -> None:
-        """顺序串行执行队列：多目标页采样批跑门禁 + 拦截取证 + 终态不可逆 + Allure 元数据与收尾对账。"""
+    def _run_batch_thread(
+        self,
+        batch_id: str,
+        run_ids: List[int],
+        is_batch: bool,
+        preflight_check: bool = True,
+        concurrency: int = 3,
+    ) -> None:
+        """双阶段全速执行调度器：多目标页采样门禁 + 批次级 DOM 缓存 5 并发预生成 + 读写智能分离并发执行 + 并发安全 Allure 合并与收尾对账。"""
         db = SessionLocal()
+        effective_conc = max(1, min(4, int(concurrency or 1)))
+        batch_dom_cache: Dict[Any, Dict[str, Any]] = {}
+        batch_dom_lock = threading.Lock()
         try:
             suite_results_dir = ALLURE_RESULTS_DIR / batch_id if is_batch else None
             if suite_results_dir:
@@ -682,8 +977,8 @@ class ExecutionCoordinator:
             executed_runs: List[TestRun] = []
             batch_preflight_shot_attached = False
 
-            # 阶段 1/2：批跑门禁通过时，对本批次缺失脚本或 script_stale=True 的用例进行限流 3 并发批量预生成，
-            # 既将 120 条总耗时压缩一半以上，又确保已生成脚本即时落盘且前端总进度条实时可见！
+            # 阶段 1/2：批跑门禁通过时，对本批次缺失脚本或 script_stale=True 的用例进行“批次级 URL DOM 缓存 + 限流 5 并发批量预生成”，
+            # 既消除 100+ 次同 URL 重复浏览器冷启，又让前端总进度条实时可见！
             if is_batch and not preflight_blocked_reason and project:
                 pregen_targets: List[tuple[int, int]] = []  # (run_id, case_id)
                 seen_pregen_cids = set()
@@ -712,13 +1007,13 @@ class ExecutionCoordinator:
                         gen_failed=0,
                         started_at=time.time(),
                     )
-                    # 标记待预生成的 pending 行当前阶段说明
                     pregen_rids = [x[0] for x in pregen_targets]
-                    db.query(TestRun).filter(TestRun.id.in_(pregen_rids), TestRun.status == "pending").update(
-                        {TestRun.current_step: f"阶段 1/2：AI 并发预生成脚本队列中（共 {len(pregen_targets)} 条）"},
-                        synchronize_session=False,
-                    )
-                    db.commit()
+                    with self._db_lock:
+                        db.query(TestRun).filter(TestRun.id.in_(pregen_rids), TestRun.status == "pending").update(
+                            {TestRun.current_step: f"阶段 1/2：AI 并发预生成脚本队列中（共 {len(pregen_targets)} 条，含批次 DOM 缓存）"},
+                            synchronize_session=False,
+                        )
+                        db.commit()
 
                     def _pregen_one(rid_cid: tuple[int, int]) -> bool:
                         rid_local, cid_local = rid_cid
@@ -732,8 +1027,8 @@ class ExecutionCoordinator:
                             if not proj_local or not case_local:
                                 return False
                             if run_local and run_local.status == "pending":
-                                with self._gen_db_lock:
-                                    run_local.current_step = "阶段 1/2：正在采集目标页 DOM 并调用 AI 生成脚本..."
+                                with self._db_lock:
+                                    run_local.current_step = "阶段 1/2：正在复用/采集 DOM 并调用 AI 生成脚本..."
                                     run_local.progress_percent = 15
                                     sub_db.commit()
                             generate_case_and_script(
@@ -743,8 +1038,11 @@ class ExecutionCoordinator:
                                 title=case_local.title,
                                 module_name=case_local.module_name,
                                 existing_case=case_local,
+                                dom_cache=batch_dom_cache,
+                                dom_cache_lock=batch_dom_lock,
+                                db_lock=self._db_lock,
                             )
-                            with self._gen_db_lock:
+                            with self._db_lock:
                                 run_local2 = sub_db.query(TestRun).filter(TestRun.id == rid_local).first()
                                 if run_local2 and run_local2.status == "pending":
                                     run_local2.current_step = "阶段 1/2 已生成脚本，等待浏览器执行"
@@ -752,7 +1050,7 @@ class ExecutionCoordinator:
                                     sub_db.commit()
                             return True
                         except Exception:
-                            with self._gen_db_lock:
+                            with self._db_lock:
                                 sub_db.rollback()
                                 run_local2 = sub_db.query(TestRun).filter(TestRun.id == rid_local).first()
                                 if run_local2 and run_local2.status == "pending":
@@ -762,7 +1060,7 @@ class ExecutionCoordinator:
                         finally:
                             sub_db.close()
 
-                    max_workers = min(3, len(pregen_targets))
+                    max_workers = min(5, len(pregen_targets))
                     gen_done_cnt = 0
                     gen_fail_cnt = 0
                     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -789,7 +1087,78 @@ class ExecutionCoordinator:
 
             self._set_batch_phase(batch_id, phase="running", run_started_at=time.time())
 
-            for idx, run_id in enumerate(run_ids):
+            # 阶段 2/2：读写智能分离调度（第 79 项决策）
+            # 纯只读/匿名无状态用例按 effective_conc 并发隔离提速；涉及加购/删改/下单/退登等有状态写用例随后严格串行排队，零状态踩踏
+            if is_batch and not preflight_blocked_reason and effective_conc > 1 and len(run_ids) >= 2:
+                readonly_run_ids: List[int] = []
+                stateful_run_ids: List[int] = []
+                for rid_cls in run_ids:
+                    r_cls = db.query(TestRun).filter(TestRun.id == rid_cls).first()
+                    if not r_cls:
+                        continue
+                    c_cls = db.query(TestCase).filter(TestCase.id == r_cls.test_case_id).first()
+                    c_meta_cls = self._case_meta(c_cls)
+                    if c_cls and not is_stateful_write_case(c_cls.title, c_cls.natural_requirement or "", c_meta_cls):
+                        readonly_run_ids.append(rid_cls)
+                    else:
+                        stateful_run_ids.append(rid_cls)
+
+                if readonly_run_ids:
+                    self._set_batch_phase(
+                        batch_id,
+                        phase="running",
+                        readonly_concurrency=effective_conc,
+                        readonly_total=len(readonly_run_ids),
+                        stateful_total=len(stateful_run_ids),
+                    )
+
+                    def _exec_readonly_worker(rid_local: int) -> None:
+                        stop_m = self._get_stop_mode(batch_id)
+                        sub_db = SessionLocal()
+                        try:
+                            r_sub = sub_db.query(TestRun).filter(TestRun.id == rid_local).first()
+                            if not r_sub:
+                                return
+                            if stop_m in ("graceful", "force"):
+                                if r_sub.status not in TERMINAL_RUN_STATUSES:
+                                    r_sub.status = "paused" if stop_m == "graceful" else "cancelled"
+                                    r_sub.progress_percent = 0
+                                    r_sub.current_step = (
+                                        "已按用户指令安全暂停，支持一键断点续跑"
+                                        if stop_m == "graceful"
+                                        else "已强制终止（尚未执行）"
+                                    )
+                                    self._db_commit(sub_db)
+                                return
+                            self._execute_single_run(
+                                sub_db,
+                                r_sub,
+                                batch_id,
+                                suite_results_dir,
+                                dom_cache=batch_dom_cache,
+                                dom_cache_lock=batch_dom_lock,
+                            )
+                        finally:
+                            sub_db.close()
+
+                    with ThreadPoolExecutor(max_workers=min(effective_conc, len(readonly_run_ids))) as exec_pool:
+                        futs = [exec_pool.submit(_exec_readonly_worker, rid_ro) for rid_ro in readonly_run_ids]
+                        for fut in as_completed(futs):
+                            try:
+                                fut.result()
+                            except Exception:
+                                pass
+                    db.expire_all()
+                    for rid_ro in readonly_run_ids:
+                        r_done = db.query(TestRun).filter(TestRun.id == rid_ro).first()
+                        if r_done:
+                            executed_runs.append(r_done)
+
+                serial_queue = stateful_run_ids
+            else:
+                serial_queue = list(run_ids)
+
+            for idx, run_id in enumerate(serial_queue):
                 stop_mode = self._get_stop_mode(batch_id)
                 run = db.query(TestRun).filter(TestRun.id == run_id).first()
                 if not run:
@@ -801,7 +1170,7 @@ class ExecutionCoordinator:
                         run.status = "paused" if stop_mode == "graceful" else "cancelled"
                         run.progress_percent = 0
                         run.current_step = "已按用户指令安全暂停，支持一键断点续跑" if stop_mode == "graceful" else "已强制终止（尚未执行）"
-                        db.commit()
+                        self._db_commit(db)
                     continue
 
                 case = db.query(TestCase).filter(TestCase.id == run.test_case_id).first()
@@ -901,15 +1270,22 @@ class ExecutionCoordinator:
                         if rep_dir:
                             run.allure_report_dir = str(rep_dir)
                             run.allure_exists = True
-                    db.commit()
+                    self._db_commit(db)
                     executed_runs.append(run)
                     continue
 
-                self._execute_single_run(db, run, batch_id, suite_results_dir)
+                self._execute_single_run(
+                    db,
+                    run,
+                    batch_id,
+                    suite_results_dir,
+                    dom_cache=batch_dom_cache,
+                    dom_cache_lock=batch_dom_lock,
+                )
                 executed_runs.append(run)
 
                 # 用例间冷却间隔（第 34 项防频率过快）
-                if idx < len(run_ids) - 1 and run.cooldown_sec > 0 and not self._get_stop_mode(batch_id):
+                if idx < len(serial_queue) - 1 and run.cooldown_sec > 0 and not self._get_stop_mode(batch_id):
                     time.sleep(run.cooldown_sec)
 
             # P0-2：批次收尾先执行 Allure → DB 自动对账，再生成套件级总 Allure 报告
@@ -923,7 +1299,7 @@ class ExecutionCoordinator:
                             br.allure_results_dir = str(suite_results_dir)
                             br.allure_report_dir = str(report_dir)
                             br.allure_exists = True
-                    db.commit()
+                    self._db_commit(db)
         finally:
             self._set_batch_phase(batch_id, phase="finished")
             with self._lock:
@@ -936,6 +1312,8 @@ class ExecutionCoordinator:
         run: TestRun,
         batch_id: str,
         suite_results_dir: Optional[Path],
+        dom_cache: Optional[Dict[Any, Dict[str, Any]]] = None,
+        dom_cache_lock: Optional[Any] = None,
     ) -> None:
         start_ts = time.perf_counter()
         project = db.query(Project).filter(Project.id == run.project_id).first()
@@ -943,10 +1321,11 @@ class ExecutionCoordinator:
         if not project or not case:
             run.status = "error"
             run.current_step = "关联项目或测试用例不存在"
-            db.commit()
+            self._db_commit(db)
             return
 
-        log_entry = create_run_log(db, run)
+        with self._db_lock:
+            log_entry = create_run_log(db, run)
         log_path = log_entry.file_path
         src_doc_name = ""
         if case.source_doc_id:
@@ -961,7 +1340,7 @@ class ExecutionCoordinator:
             run.status = "running"
             run.progress_percent = 10
             run.current_step = "初始化执行环境与检查脚本"
-            db.commit()
+            self._db_commit(db)
             log(f"开始执行测试用例：[{case.module_name}] {case.title}")
 
             # 演示商城可选执行前自动重置
@@ -999,19 +1378,21 @@ class ExecutionCoordinator:
                         headless=run.headless,
                         batch_id=run.run_code,
                     )
-                self._write_synthetic_blocked_allure_result(
-                    results_dir,
-                    run,
-                    case,
-                    f"[scope=case | local_target_skip] {reason_msg}",
-                )
-                append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
-                if not suite_results_dir:
-                    rep_dir = generate_online_allure_report(results_dir, run.run_code)
-                    if rep_dir:
-                        run.allure_report_dir = str(rep_dir)
-                        run.allure_exists = True
-                db.commit()
+                with self._allure_merge_lock:
+                    self._write_synthetic_blocked_allure_result(
+                        results_dir,
+                        run,
+                        case,
+                        f"[scope=case | local_target_skip] {reason_msg}",
+                    )
+                with self._db_lock:
+                    append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
+                    if not suite_results_dir:
+                        rep_dir = generate_online_allure_report(results_dir, run.run_code)
+                        if rep_dir:
+                            run.allure_report_dir = str(rep_dir)
+                            run.allure_exists = True
+                    db.commit()
                 return
 
             # 第 16 项：提交无脚本用例（或已标为过期的旧域名/旧定位脚本）支持一键自动生成后直接执行
@@ -1023,7 +1404,7 @@ class ExecutionCoordinator:
                     if is_stale_regen
                     else "检测到无脚本用例，正在自动采集 DOM 并调用 AI 生成脚本"
                 )
-                db.commit()
+                self._db_commit(db)
                 log(
                     "[自动流水线] 检测到已过期脚本（script_stale=True），自动重新采集实时 DOM 并生成适配当前站点的脚本..."
                     if is_stale_regen
@@ -1037,29 +1418,34 @@ class ExecutionCoordinator:
                     module_name=case.module_name,
                     existing_case=case,
                     log_cb=log,
+                    dom_cache=dom_cache,
+                    dom_cache_lock=dom_cache_lock,
+                    db_lock=self._db_lock,
                 )
-                db.refresh(case)
+                with self._db_lock:
+                    db.refresh(case)
 
             script_code = case.script_code or ""
             run.executed_script_code = script_code
             run.progress_percent = 35
             run.current_step = "执行 Python AST 安全白名单与 Playwright API 校验"
-            db.commit()
+            self._db_commit(db)
 
             ast_res = validate_script_ast(script_code, strict_playwright_lint=True, allow_captcha_target=allow_captcha_target)
             if not ast_res["safe"]:
                 raise ScriptValidationError("AST 与 Playwright API 安全校验拦截：" + "; ".join(ast_res["errors"]))
             log("[安全守卫] AST 白名单与 Playwright API 静态校验通过，准备拉起隔离 Playwright 子进程执行")
 
-            results_dir = suite_results_dir if suite_results_dir else (ALLURE_RESULTS_DIR / run.run_code)
-            results_dir.mkdir(parents=True, exist_ok=True)
-            before_result_files = {p.name for p in results_dir.glob("*-result.json")}
+            # 第 79 项并发安全防竞态：每个 run 永远写入专属独立结果子目录完成打标，再原子合并到 suite_results_dir
+            run_results_dir = ALLURE_RESULTS_DIR / run.run_code
+            run_results_dir.mkdir(parents=True, exist_ok=True)
+            before_result_files = {p.name for p in run_results_dir.glob("*-result.json")}
             shot_dir = SCREENSHOTS_DIR / run.run_code
             shot_dir.mkdir(parents=True, exist_ok=True)
 
             run.progress_percent = 50
             run.current_step = "正在浏览器中执行 Playwright 自动化测试"
-            db.commit()
+            self._db_commit(db)
 
             rc, output, timed_out = self._run_pytest_subprocess(
                 db=db,
@@ -1067,7 +1453,7 @@ class ExecutionCoordinator:
                 project=project,
                 case=case,
                 script_code=script_code,
-                results_dir=results_dir,
+                results_dir=run_results_dir,
                 shot_dir=shot_dir,
                 allow_captcha_target=allow_captcha_target,
                 log_cb=log,
@@ -1087,9 +1473,10 @@ class ExecutionCoordinator:
                     run.progress_percent = 0
                     run.current_step = "已被用户强制立即终止"
                     run.duration_sec = round(time.perf_counter() - start_ts, 2)
-                    db.commit()
-                    log("[强制终止] 用户触发强制终止，已强杀测试子进程树")
-                    append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
+                    with self._db_lock:
+                        db.commit()
+                        log("[强制终止] 用户触发强制终止，已强杀测试子进程树")
+                        append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
                     return
 
             # P0-2：优先识别安全验证/验证码拦截（包含 conftest 自动 pytest.skip("[ENV_BLOCKED]") 或运行期输出命中）
@@ -1114,44 +1501,28 @@ class ExecutionCoordinator:
                 run.doc_revision_advice = "请前往【项目管理】点击“捕获登录态”完成人工过检或上传有效 storage_state.json 后重跑（平台未修改您的原文档）。"
                 run.progress_percent = 90
                 run.current_step = "命中环境/安全验证拦截（已跳过，不计入业务失败）"
-                db.commit()
+                self._db_commit(db)
                 log(f"[环境拦截跳过] {blocked_reason} —— 已按 blocked 归类，跳过自愈避免空转")
             elif rc == 0:
                 final_status = "passed"
                 run.failure_category = "none"
                 run.progress_percent = 90
                 run.current_step = "测试全部通过，正在生成 Allure 报告"
-                db.commit()
+                self._db_commit(db)
                 log("[执行通过] 所有测试步骤与业务断言均一次性通过！")
             else:
                 log(f"[首次执行失败] pytest 退出码={rc}，超时={timed_out}")
-                # 判断是否为定位器/交互层失效（TimeoutError / waiting for locator / strict mode / hidden / 样式层遮挡）
-                # 严守红线：不放宽业务文本/数值/URL 断言失败，绝不自愈洗白站点真实缺陷
-                is_explicit_locator_err = any(
-                    kw in output
-                    for kw in (
-                        "strict mode violation",
-                        "resolved to hidden",
-                        "intercepts pointer events",
-                        "element is not visible",
-                    )
-                )
-                is_locator_err = (not timed_out) and (
-                    is_explicit_locator_err
-                    or (
-                        ("TimeoutError" in output or "waiting for locator" in output)
-                        and "AssertionError" not in output
-                        and "Locator expected to" not in output
-                    )
-                )
+                # 第 77 项决策：精准放行纯定位/交互层失效（含 element(s) not found / strict mode / hidden / pointer intercept），
+                # 同时严格屏蔽真实业务断言失败，并在自愈后叠加代码级 AST 断言守恒护栏严防洗白缺陷
+                is_locator_err = _is_healable_locator_failure(output, timed_out)
 
                 healed_ok = False
                 heal_blocked = False
                 if is_locator_err and run.healing_enabled:
                     run.progress_percent = 68
                     run.current_step = "检测到页面定位器失效，正在触发 AI 自愈修复"
-                    db.commit()
-                    log("[AI 自愈启动] 识别为定位元素失效（非业务断言错误），正在重采目标页实时 DOM 并请求最小化定位补丁...")
+                    self._db_commit(db)
+                    log("[AI 自愈启动] 识别为定位/交互层失效（非业务值断言错误），正在重采目标页实时 DOM + 融合定位库请求最小化补丁...")
 
                     healing_record, heal_blocked, heal_block_reason = self._attempt_self_heal(
                         db=db,
@@ -1160,10 +1531,11 @@ class ExecutionCoordinator:
                         case=case,
                         old_script=script_code,
                         error_output=output,
-                        results_dir=results_dir,
+                        results_dir=run_results_dir,
                         shot_dir=shot_dir,
                         allow_captcha_target=allow_captcha_target,
                         log_cb=log,
+                        run_start_ts=start_ts,
                     )
                     if heal_blocked:
                         final_status = "blocked"
@@ -1172,7 +1544,7 @@ class ExecutionCoordinator:
                         run.doc_revision_advice = "请先在【项目管理】配置有效 storage_state.json 登录态后重跑（平台未修改原文档）。"
                         run.progress_percent = 90
                         run.current_step = "自愈重采命中安全验证页，已终止并标 blocked"
-                        db.commit()
+                        self._db_commit(db)
                         log(f"[自愈终止] 命中安全验证拦截页（{heal_block_reason}），已转为 blocked 不再重试")
                     elif healing_record and healing_record.is_success:
                         healed_ok = True
@@ -1183,42 +1555,65 @@ class ExecutionCoordinator:
                         run.doc_revision_advice = healing_record.doc_revision_advice
                         run.progress_percent = 90
                         run.current_step = "AI 自愈重跑通过，正在生成报告"
-                        db.commit()
-                        log("[AI 自愈成功] 使用修复后脚本重跑通过！原上传文档保持只读未改动，修订建议已写入日志末尾。")
+                        self._db_commit(db)
+                        log("[AI 自愈成功] 补丁已通过 AST 断言守恒护栏且重跑通过！原上传文档保持只读未改动，修订建议已写入日志末尾。")
 
                 if not healed_ok and not heal_blocked:
                     final_status = "failed"
                     run.progress_percent = 85
                     run.current_step = "正在进行 AI 错误归因与缺陷诊断"
-                    db.commit()
-                    diag = self._diagnose_failure(db, case, output, log)
-                    cat = diag.get("failure_category", "site_bug")
-                    # P1-6 / P1-7：二次安全防线 + 语义强一致——只要归因为 env_blocked 或输出命中拦截证据，必须同步置 blocked
-                    if (not allow_captcha_target) and detect_blocked_in_output(output)[0]:
-                        cat = "env_blocked"
-                    if cat == "env_blocked":
-                        final_status = "blocked"
+                    self._db_commit(db)
+                    if timed_out:
+                        # 看门狗硬超时熔断属基础设施超时异常，直接确定性归因
+                        cat = "env_error"
+                        run.ai_diagnosis = "【看门狗硬超时熔断】单条用例执行超过硬超时阈值，已被执行引擎自动终止并清理孤儿进程。"
+                        run.doc_revision_advice = "请检查是否存在死等待或网络响应过慢，可适当优化页面等待逻辑后重跑（平台未修改原文档）。"
+                    else:
+                        # 第 81 项决策：真实执行失败 100% 由第三方大模型完成五维深度归因与修订建议
+                        diag = self._diagnose_failure(db, case, output, log)
+                        cat = diag.get("failure_category", "site_bug")
+                        diag_text = str(diag.get("diagnosis") or "")
+                        advice_text = str(diag.get("doc_revision_advice") or "")
+
+                        # 第 77 项决策：物理证据制 blocked 硬代码复核，彻底消灭“幽灵 blocked”
+                        phys_blocked, _ = detect_blocked_in_output(output)
+                        if (not allow_captcha_target) and phys_blocked:
+                            cat = "env_blocked"
+                            final_status = "blocked"
+                        elif cat == "env_blocked" and not phys_blocked:
+                            cat = _infer_fallback_category_when_not_blocked(output)
+                            final_status = "failed"
+                            diag_text = (
+                                f"{diag_text} [框架硬复核：执行输出无物理安全验证/网关拦截证据，已拦截 AI 误判 env_blocked 并纠偏为 {cat}]"
+                            ).strip()
+                            log(f"[物理证据复核] LLM 返回 env_blocked 但输出无物理拦截特征，已纠偏为 {cat}（保持 failed）")
+
+                        run.ai_diagnosis = diag_text
+                        run.doc_revision_advice = advice_text
                     run.failure_category = cat
-                    run.ai_diagnosis = diag.get("diagnosis", "")
-                    run.doc_revision_advice = diag.get("doc_revision_advice", "")
                     log(f"[错误归因] 分类={run.failure_category} | 状态={final_status} | {run.ai_diagnosis}")
 
-            # 收集截图
+            # 收集截图 & 保真压缩 pytest 输出（保留头部真实堆栈，折叠超长 Aria snapshot；自愈通过保留最终通过输出）
             shots = sorted([str(p) for p in shot_dir.glob("*.png")])
             run.screenshots_json = json.dumps(shots, ensure_ascii=False)
             run.screenshots_exist = len(shots) > 0
-            run.pytest_output = output[-12000:]
-            run.allure_results_dir = str(results_dir)
+            if final_status != "healed_passed":
+                run.pytest_output = _compact_pytest_output(output, max_chars=12000)
             run.status = final_status
             enforce_run_status_invariants(run)
 
-            # P2-14：为 Allure 结果补齐 run_code、归因标签、优先级与 blocked→skipped 映射
-            self._tag_allure_results(results_dir, before_result_files, run, case)
+            # 在当前 run 专属目录打标签（零并发竞态），再原子合并至批次套件目录
+            self._tag_allure_results(run_results_dir, before_result_files, run, case)
+            if suite_results_dir:
+                self._merge_allure_to_suite(run_results_dir, suite_results_dir)
+                run.allure_results_dir = str(suite_results_dir)
+            else:
+                run.allure_results_dir = str(run_results_dir)
 
             # 单条独立执行时立即写入环境元数据并生成在线 Allure 报告（批量模式由外层统一合并生成 1 份套件级总报告）
             if not suite_results_dir:
                 write_allure_metadata(
-                    results_dir=results_dir,
+                    results_dir=run_results_dir,
                     project_name=project.name,
                     base_url=project.base_url,
                     health_check_path=getattr(project, "health_check_path", "") or "",
@@ -1228,7 +1623,7 @@ class ExecutionCoordinator:
                     headless=run.headless,
                     batch_id=run.run_code,
                 )
-                rep_dir = generate_online_allure_report(results_dir, run.run_code)
+                rep_dir = generate_online_allure_report(run_results_dir, run.run_code)
                 if rep_dir:
                     run.allure_report_dir = str(rep_dir)
                     run.allure_exists = True
@@ -1247,8 +1642,9 @@ class ExecutionCoordinator:
             run.current_step = step_text
 
             # 先写入日志末尾结构化诊断与只读修订建议报告，再一次性对外提交终态
-            append_structured_diagnosis_footer(db, run, log_entry, healing_record, src_doc_name, case.source_row_no)
-            db.commit()
+            with self._db_lock:
+                append_structured_diagnosis_footer(db, run, log_entry, healing_record, src_doc_name, case.source_row_no)
+                db.commit()
 
         except ScriptValidationError as exc:
             run.status = "error"
@@ -1258,9 +1654,10 @@ class ExecutionCoordinator:
             run.duration_sec = round(time.perf_counter() - start_ts, 2)
             run.progress_percent = 100
             run.current_step = f"脚本静态校验拦截：{str(exc)[:80]}"
-            db.commit()
-            log(f"[脚本校验拦截] {exc}")
-            append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
+            with self._db_lock:
+                db.commit()
+                log(f"[脚本校验拦截] {exc}")
+                append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
         except Exception as exc:
             run.status = "error"
             run.failure_category = "env_error"
@@ -1269,9 +1666,10 @@ class ExecutionCoordinator:
             run.duration_sec = round(time.perf_counter() - start_ts, 2)
             run.progress_percent = 100
             run.current_step = f"执行异常：{str(exc)[:80]}"
-            db.commit()
-            log(f"[执行异常] {exc}")
-            append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
+            with self._db_lock:
+                db.commit()
+                log(f"[执行异常] {exc}")
+                append_structured_diagnosis_footer(db, run, log_entry, None, src_doc_name, case.source_row_no)
 
     def _run_pytest_subprocess(
         self,
@@ -1312,6 +1710,17 @@ class ExecutionCoordinator:
                 "PYTHONIOENCODING": "utf-8",
             }
         )
+        # D3 环境变量安全注入：仅注入子进程 env，严禁在日志/Allure 中回显明文密码；未配置时显式清理防止宿主机残留污染
+        test_account_user = str(getattr(project, "test_account_user", "") or "").strip()
+        test_account_password = str(getattr(project, "test_account_password", "") or "").strip()
+        if test_account_user:
+            env["TARGET_TEST_USER"] = test_account_user
+        else:
+            env.pop("TARGET_TEST_USER", None)
+        if test_account_password:
+            env["TARGET_TEST_PASSWORD"] = test_account_password
+        else:
+            env.pop("TARGET_TEST_PASSWORD", None)
 
         hard_timeout = max(30, get_setting_int(db, "single_case_timeout_sec", 120))
         cmd = [
@@ -1376,11 +1785,17 @@ class ExecutionCoordinator:
         shot_dir: Path,
         allow_captcha_target: bool = False,
         log_cb=None,
+        run_start_ts: Optional[float] = None,
     ) -> tuple[Optional[HealingLog], bool, str]:
-        """定位器失效自愈：重采用例目标页实时 DOM（遇安全验证拦截立刻终止）-> 最小补丁 -> AST/Lint 校验 -> 重跑验证。"""
+        """定位器失效可控 2 轮渐进式自愈：匿名上下文一致重采 DOM（遇拦截熔断）-> 最小补丁 -> AST/双重防洗白校验 -> 重跑验证。"""
         heal_start = time.perf_counter()
+        orig_script = old_script
         dom_elements = []
         meta = self._case_meta(case)
+        use_anonymous_ctx = allow_captcha_target or is_anonymous_target_case(
+            case.title, case.natural_requirement or "", meta
+        )
+        is_stateful_write = is_stateful_write_case(case.title, case.natural_requirement or "", meta)
         target_urls = extract_target_urls(
             base_url=project.base_url,
             related_urls=str(meta.get("related_urls") or ""),
@@ -1392,7 +1807,7 @@ class ExecutionCoordinator:
                 timeout_sec=project.timeout_sec,
                 viewport_width=project.viewport_width,
                 viewport_height=project.viewport_height,
-                storage_state_path="" if allow_captcha_target else (project.storage_state_path or ""),
+                storage_state_path="" if use_anonymous_ctx else (project.storage_state_path or ""),
                 scan_mall_modals=("/mall" in project.base_url),
             )
             # P1-8：若自愈重采 DOM 命中安全验证弹层，立刻终止自愈并返回 blocked，避免 20~40s 无效空转
@@ -1401,114 +1816,210 @@ class ExecutionCoordinator:
                 if log_cb:
                     log_cb(f"[自愈熔断] 目标页 {', '.join(target_urls)} 命中安全验证拦截（{blk_reason}），取消自愈直接转 blocked")
                 return None, True, blk_reason
-            dom_elements = dom_meta["elements"]
+            dom_elements = dom_meta.get("elements") or []
             if log_cb:
-                log_cb(f"[自愈DOM重采] 已探测 {', '.join(target_urls)}，获取最新有效交互节点 {len(dom_elements)} 个")
+                log_cb(f"[自愈DOM重采] 已探测 {', '.join(target_urls)}（匿名={use_anonymous_ctx}），获取最新有效交互节点 {len(dom_elements)} 个")
         except Exception as exc:
             if log_cb:
                 log_cb(f"[自愈DOM重采失败] {exc}")
 
-        failed_loc = ""
-        m = re.search(r"locator\(['\"]([^'\"]+)['\"]\)|get_by_test_id\(['\"]([^'\"]+)['\"]\)", error_output)
-        if m:
-            failed_loc = m.group(1) or m.group(2) or ""
-
+        # 第 77 & 80 项决策：将用户精选定位库（有状态写用例保留前置锚点）与去空蒸馏 DOM Top 50 注入自愈上下文
+        loc_budget = 38 if is_stateful_write else 30
+        try:
+            matched_locs = match_project_locators(
+                db,
+                project.id,
+                target_urls=target_urls,
+                module_name=case.module_name or "",
+                title=case.title or "",
+                requirement=case.natural_requirement or "",
+                max_items=loc_budget,
+                is_stateful_write=is_stateful_write,
+            )
+        except TypeError:
+            matched_locs = match_project_locators(
+                db,
+                project.id,
+                target_urls=target_urls,
+                module_name=case.module_name or "",
+                title=case.title or "",
+                requirement=case.natural_requirement or "",
+                max_items=loc_budget,
+            )
+        compact_locs = compact_locators_for_prompt(matched_locs, max_items=loc_budget)
         provider, llm_cfg = get_active_llm_provider(db)
-        user_prompt = json.dumps(
-            {
-                "case_title": case.title,
-                "target_urls": target_urls,
-                "failed_locator": failed_loc,
-                "error_excerpt": error_output[-1500:],
-                "old_script": old_script,
-                "realtime_dom_elements": dom_elements[:120],
-            },
-            ensure_ascii=False,
-        )
 
-        heal_res = provider.chat_json(
-            system_prompt=PROMPT_HEAL_SYSTEM,
-            user_prompt=user_prompt,
-            task_kind="self_heal",
-            context={
-                "old_script": old_script,
-                "failed_locator": failed_loc,
-                "dom_elements": dom_elements,
-            },
-            log_cb=log_cb,
-        )
+        def _run_heal_round(
+            round_no: int,
+            base_script: str,
+            cur_error_output: str,
+        ) -> tuple[Optional[HealingLog], bool, str, str, str, bool]:
+            round_start = time.perf_counter()
+            concise_err = _extract_concise_pytest_error(cur_error_output, max_chars=2400)
+            _, failed_loc = _extract_error_lineno_and_locator(cur_error_output)
+            compact_dom = _compact_balanced_dom_for_heal(
+                dom_elements,
+                error_excerpt=concise_err,
+                failed_loc=failed_loc,
+                ctx_text=f"{case.title} {failed_loc} {concise_err[:400]}",
+                max_items=50,
+            )
+            user_prompt = json.dumps(
+                {
+                    "heal_round": round_no,
+                    "case_title": case.title,
+                    "target_urls": target_urls,
+                    "failed_locator": failed_loc,
+                    "error_excerpt": concise_err,
+                    "old_script": base_script,
+                    "user_locators_priority": compact_locs,
+                    "realtime_dom_elements": compact_dom,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            heal_res = provider.chat_json(
+                system_prompt=PROMPT_HEAL_SYSTEM,
+                user_prompt=user_prompt,
+                task_kind="self_heal",
+                context={
+                    "old_script": base_script,
+                    "failed_locator": failed_loc,
+                    "dom_elements": dom_elements,
+                    "user_locators": matched_locs,
+                },
+                log_cb=log_cb,
+            )
+            # 第 77 项决策：移除扫描 AI 解释文本触发的误杀逻辑，仅允许基于浏览器物理 DOM 探测结果置 blocked
+            if heal_res.get("blocked_by_captcha") and not dom_elements and not allow_captcha_target:
+                return None, True, str(heal_res.get("heal_reason") or "诊断命中安全验证拦截页"), base_script, "", False
 
-        if heal_res.get("blocked_by_captcha") or (
-            not heal_res.get("can_heal", False)
-            and not allow_captcha_target
-            and detect_blocked_in_output(str(heal_res.get("heal_reason") or ""))[0]
-        ):
-            return None, True, str(heal_res.get("heal_reason") or "诊断命中安全验证拦截页")
+            patched_script = str(heal_res.get("patched_script") or "").strip()
+            can_heal = bool(heal_res.get("can_heal", False)) and bool(patched_script) and patched_script != base_script
+            is_success = False
+            heal_reason_text = str(heal_res.get("heal_reason") or "").strip()
+            next_out = ""
+            next_to = False
+            hit_blocked = False
+            hit_blk_reason = ""
 
-        patched_script = str(heal_res.get("patched_script") or "").strip()
-        can_heal = bool(heal_res.get("can_heal", False)) and bool(patched_script) and patched_script != old_script
-        is_success = False
+            if can_heal:
+                ast_ok = validate_script_ast(patched_script, strict_playwright_lint=True, allow_captcha_target=allow_captcha_target)
+                if not ast_ok["safe"]:
+                    if log_cb:
+                        log_cb(f"[第{round_no}轮自愈拦截] AI 自愈脚本未通过 AST/Playwright 校验：{ast_ok['errors']}")
+                    heal_reason_text = f"【AST 静态校验拦截】{'; '.join(ast_ok['errors'])}"
+                else:
+                    # 第 77 项 & V3.9 双重防洗白校验：第2轮同时校对 round1->round2 与 orig->round2，严防累积洗白
+                    integrity_base = validate_heal_patch_integrity(base_script, patched_script)
+                    integrity_orig = (
+                        validate_heal_patch_integrity(orig_script, patched_script)
+                        if base_script != orig_script
+                        else {"valid": True, "reasons": []}
+                    )
+                    if not integrity_base["valid"] or not integrity_orig["valid"]:
+                        merged_reasons = list(
+                            dict.fromkeys((integrity_base.get("reasons") or []) + (integrity_orig.get("reasons") or []))
+                        )
+                        guard_msg = "；".join(merged_reasons)
+                        if log_cb:
+                            log_cb(f"[第{round_no}轮防洗白护栏拦截] 已一票否决自愈补丁：{guard_msg}")
+                        heal_reason_text = f"【AST 断言守恒护栏拦截（拒绝洗白）】{guard_msg}"
+                    else:
+                        if log_cb:
+                            log_cb(f"[第{round_no}轮自愈重跑] 补丁脚本已通过 AST 白名单与断言守恒护栏校验，正在执行重跑验证...")
+                        if run.auto_reset_mall and "/mall" in project.base_url:
+                            mall_sandbox_service.reset_state(keep_config=True)
+                        for old_f in results_dir.glob("*-result.json"):
+                            try:
+                                old_f.unlink()
+                            except Exception:
+                                pass
+                        rc_r, out_r, to_r = self._run_pytest_subprocess(
+                            db=db,
+                            run=run,
+                            project=project,
+                            case=case,
+                            script_code=patched_script,
+                            results_dir=results_dir,
+                            shot_dir=shot_dir,
+                            allow_captcha_target=allow_captcha_target,
+                            log_cb=log_cb,
+                        )
+                        next_out, next_to = out_r, to_r
+                        if not allow_captcha_target:
+                            if "[ENV_BLOCKED]" in out_r:
+                                hit_blocked = True
+                                m_b = re.search(r"\[ENV_BLOCKED\]\s*([^\n]+)", out_r)
+                                hit_blk_reason = m_b.group(1).strip() if m_b else "自愈重跑命中安全验证拦截"
+                            elif rc_r != 0:
+                                blk_h, blk_m = detect_blocked_in_output(out_r)
+                                if blk_h:
+                                    hit_blocked = True
+                                    hit_blk_reason = blk_m
+                        is_success = (rc_r == 0) and (not hit_blocked) and ("[ENV_BLOCKED]" not in out_r)
+                        if is_success:
+                            run.pytest_output = _compact_pytest_output(out_r, max_chars=12000)
 
-        if can_heal:
-            ast_ok = validate_script_ast(patched_script, strict_playwright_lint=True, allow_captcha_target=allow_captcha_target)
-            if ast_ok["safe"]:
+            round_prefix = f"[第{round_no}轮]"
+            tagged_reason = heal_reason_text if heal_reason_text.startswith(round_prefix) else f"{round_prefix} {heal_reason_text}".strip()
+
+            hlog = HealingLog(
+                test_run_id=run.id,
+                llm_config_id=llm_cfg.id if llm_cfg else None,
+                failed_locator=str(heal_res.get("failed_locator") or failed_loc)[:500],
+                suggested_locator=str(heal_res.get("suggested_locator") or "")[:500],
+                error_message=concise_err[:1500],
+                old_script=orig_script,
+                patched_script=patched_script,
+                heal_reason=tagged_reason,
+                doc_revision_advice=str(heal_res.get("doc_revision_advice") or ""),
+                is_success=is_success,
+                heal_duration_sec=round(time.perf_counter() - round_start, 2),
+            )
+            with self._db_lock:
+                db.add(hlog)
+                db.commit()
+                db.refresh(hlog)
+            return hlog, hit_blocked, hit_blk_reason, patched_script, next_out, next_to
+
+        lineno1, loc1 = _extract_error_lineno_and_locator(error_output)
+        hlog1, blk1, blk_reason1, r1_script, out1, to1 = _run_heal_round(1, orig_script, error_output)
+        if blk1:
+            return hlog1, True, blk_reason1
+        if hlog1 is None or hlog1.is_success:
+            return hlog1, False, ""
+
+        # V3.9 可控第 2 轮渐进自愈：仅当第 1 轮重跑推进了报错行号或变更了失效定位器、新失败仍属可自愈定位失效且未超预算（<90s）才触发
+        if out1 and not to1:
+            lineno2, loc2 = _extract_error_lineno_and_locator(out1)
+            progressed = (lineno2 > lineno1 > 0) or (bool(loc2) and loc2 != loc1)
+            healable2 = _is_healable_locator_failure(out1, to1)
+            elapsed_total = time.perf_counter() - (run_start_ts if run_start_ts is not None else heal_start)
+            if progressed and healable2 and elapsed_total < 90.0:
                 if log_cb:
-                    log_cb("[自愈重跑] 补丁脚本已通过 AST 与 Playwright API 校验，正在执行重跑验证...")
-                # 若开启自动重置演示商城，先恢复干净数据再重跑自愈脚本
-                if run.auto_reset_mall and "/mall" in project.base_url:
-                    mall_sandbox_service.reset_state(keep_config=True)
-                # 清理单条旧失败结果，使 Allure 报告反映最终自愈结果
-                if not run.batch_id or results_dir.name == run.run_code:
-                    for old_f in results_dir.glob("*-result.json"):
-                        try:
-                            old_f.unlink()
-                        except Exception:
-                            pass
-                rc2, out2, _ = self._run_pytest_subprocess(
-                    db=db,
-                    run=run,
-                    project=project,
-                    case=case,
-                    script_code=patched_script,
-                    results_dir=results_dir,
-                    shot_dir=shot_dir,
-                    allow_captcha_target=allow_captcha_target,
-                    log_cb=log_cb,
-                )
-                is_success = rc2 == 0 and ("[ENV_BLOCKED]" not in out2)
-                if is_success:
-                    run.pytest_output = out2[-12000:]
-            else:
-                if log_cb:
-                    log_cb(f"[自愈拦截] AI 自愈脚本未通过 AST/Playwright 校验：{ast_ok['errors']}")
+                    log_cb(
+                        f"[第2轮自愈启动] 第1轮重跑报错推进（行号 {lineno1}->{lineno2}，定位器 {loc1!r}->{loc2!r}），"
+                        f"已耗 {elapsed_total:.1f}s < 90s，启动第 2 轮最小化修复..."
+                    )
+                hlog2, blk2, blk_reason2, _, _, _ = _run_heal_round(2, r1_script, out1)
+                if blk2:
+                    return hlog2, True, blk_reason2
+                if hlog2 is not None:
+                    return hlog2, False, ""
 
-        hlog = HealingLog(
-            test_run_id=run.id,
-            llm_config_id=llm_cfg.id if llm_cfg else None,
-            failed_locator=str(heal_res.get("failed_locator") or failed_loc),
-            suggested_locator=str(heal_res.get("suggested_locator") or ""),
-            error_message=error_output[-1500:],
-            old_script=old_script,
-            patched_script=patched_script,
-            heal_reason=str(heal_res.get("heal_reason") or ""),
-            doc_revision_advice=str(heal_res.get("doc_revision_advice") or ""),
-            is_success=is_success,
-            heal_duration_sec=round(time.perf_counter() - heal_start, 2),
-        )
-        db.add(hlog)
-        db.commit()
-        db.refresh(hlog)
-        return hlog, False, ""
+        return hlog1, False, ""
 
     def _diagnose_failure(self, db: Session, case: TestCase, error_output: str, log_cb) -> Dict[str, Any]:
         provider, _ = get_active_llm_provider(db)
         user_prompt = json.dumps(
             {
                 "case_title": case.title,
-                "expected_result": case.expected_result,
-                "error_output": _extract_concise_pytest_error(error_output, max_chars=2200),
+                "expected_result": (case.expected_result or "")[:400],
+                "error_output": _extract_concise_pytest_error(error_output, max_chars=1800),
             },
             ensure_ascii=False,
+            separators=(",", ":"),
         )
         return provider.chat_json(
             system_prompt=PROMPT_DIAG_SYSTEM,

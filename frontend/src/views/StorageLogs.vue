@@ -50,8 +50,8 @@
           <p class="page-sub">超出上限时仅删除最旧 `.log` 物理文件，绝不误删 Allure 报告与历史统计数据</p>
         </div>
         <div style="display: flex; align-items: center; gap: 8px">
-          <span style="font-size: 12.5px; color: var(--text-secondary)">最高保留条数 (5~500)：</span>
-          <el-input-number v-model="maxLogRetention" :min="5" :max="500" size="small" style="width: 112px" />
+          <span style="font-size: 12.5px; color: var(--text-secondary)">最高保留条数 (5~1000)：</span>
+          <el-input-number v-model="maxLogRetention" :min="5" :max="1000" size="small" style="width: 112px" />
           <el-button type="primary" size="small" @click="saveLogLimit">保存并立即生效</el-button>
         </div>
       </div>
@@ -101,7 +101,7 @@ import http, { downloadWithAuth } from '../api/http'
 
 const summary = ref({ total_human: '0 B', total_files: 0, directories: [] })
 const logs = ref([])
-const maxLogRetention = ref(50)
+const maxLogRetention = ref(300)
 const viewVisible = ref(false)
 const viewingCode = ref('')
 const viewingContent = ref('')
@@ -114,7 +114,7 @@ async function loadAll() {
   ])
   summary.value = sRes.data
   logs.value = lRes.data || []
-  maxLogRetention.value = Number(cfgRes.data?.max_log_retention?.value || 50)
+  maxLogRetention.value = Number(cfgRes.data?.max_log_retention?.value || 300)
 }
 
 async function cleanCategory(key, label) {

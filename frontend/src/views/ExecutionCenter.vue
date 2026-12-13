@@ -195,6 +195,13 @@
           <span>用例冷却(秒)：</span>
           <el-input-number v-model="runOpts.cooldown_sec" :min="0" :max="10" :step="0.5" size="small" style="width: 96px" />
         </div>
+        <div
+          style="display: flex; align-items: center; gap: 6px; font-size: 12.5px"
+          title="纯只读/匿名用例按此并发数隔离提速；加购/删改/下单/退登等有状态写操作用例自动串行零冲突"
+        >
+          <span>只读并发：</span>
+          <el-input-number v-model="runOpts.concurrency" :min="1" :max="4" :step="1" size="small" style="width: 84px" />
+        </div>
         <el-checkbox v-model="runOpts.healing_enabled">启用定位失效 AI 自愈</el-checkbox>
         <el-checkbox v-model="runOpts.headless">无头静默运行</el-checkbox>
         <el-checkbox v-model="runOpts.preflight_check">批跑前会话与拦截门禁</el-checkbox>
@@ -354,6 +361,7 @@ let pollTimer = null
 const runOpts = reactive({
   slow_mo_ms: 200,
   cooldown_sec: 0.5,
+  concurrency: 3,
   healing_enabled: true,
   headless: true,
   preflight_check: true,

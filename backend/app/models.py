@@ -78,6 +78,8 @@ class Project(Base):
     viewport_height = Column(Integer, default=720, nullable=False)
     storage_state_path = Column(String(500), default="")
     health_check_path = Column(String(255), default="", nullable=False)
+    test_account_user = Column(String(128), default="", nullable=False)
+    test_account_password = Column(String(256), default="", nullable=False)
     description = Column(Text, default="")
     created_at = Column(DateTime, default=now_bj, nullable=False)
 

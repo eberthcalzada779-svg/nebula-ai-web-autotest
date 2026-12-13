@@ -53,24 +53,44 @@
     <div class="page-card">
       <div class="section-bar">
         <h3 class="section-title">项目定位元素清单（{{ locators.length }}）</h3>
-        <div style="display: flex; gap: 8px">
-          <el-input v-model="keyword" placeholder="搜索页面 / 元素名 / 表达式..." size="small" style="width: 260px" clearable @input="loadLocators" />
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+          <el-input v-model="keyword" placeholder="搜索页面 / 元素名 / 表达式..." size="small" style="width: 220px" clearable @input="loadLocators" />
           <el-button size="small" plain @click="loadLocators">刷新</el-button>
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :disabled="selectedIds.length === 0 || deleting"
+            :loading="deleting"
+            @click="batchRemoveSelected"
+          >
+            批量删除所选 ({{ selectedIds.length }})
+          </el-button>
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :disabled="locators.length === 0 || deleting"
+            @click="clearAllLocators"
+          >
+            清空全部元素
+          </el-button>
         </div>
       </div>
 
-      <el-table :data="locators" border>
-        <el-table-column prop="page_name" label="所属页面" width="130" />
-        <el-table-column prop="element_name" label="元素名称" width="160" />
-        <el-table-column prop="locator_type" label="方式" width="100">
+      <el-table ref="tableRef" :data="locators" :row-key="(r) => r.id" border @selection-change="onSelectionChange">
+        <el-table-column type="selection" width="44" />
+        <el-table-column prop="page_name" label="所属页面" width="125" show-overflow-tooltip />
+        <el-table-column prop="element_name" label="元素名称" width="150" show-overflow-tooltip />
+        <el-table-column prop="locator_type" label="方式" width="84">
           <template #default="{ row }"><span class="status-pill mono">{{ row.locator_type }}</span></template>
         </el-table-column>
-        <el-table-column prop="locator_value" label="定位表达式" min-width="220">
+        <el-table-column prop="locator_value" label="定位表达式" min-width="210">
           <template #default="{ row }"><code style="font-size: 12.5px">{{ row.locator_value }}</code></template>
         </el-table-column>
-        <el-table-column prop="description" label="用途说明" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="source_file" label="来源文档" width="160" show-overflow-tooltip />
-        <el-table-column label="操作" width="120" fixed="right">
+        <el-table-column prop="description" label="用途说明" min-width="160" show-overflow-tooltip />
+        <el-table-column prop="source_file" label="来源文档" width="140" show-overflow-tooltip />
+        <el-table-column label="操作" width="110" fixed="right">
           <template #default="{ row }">
             <el-button size="small" link type="primary" @click="openEdit(row)">编辑</el-button>
             <el-button size="small" link type="danger" @click="removeItem(row)">删除</el-button>
@@ -101,22 +121,30 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ref, reactive, watch, onMounted } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http, { downloadWithAuth } from '../api/http'
 
 const props = defineProps({ projectId: Number })
+const tableRef = ref(null)
 const locators = ref([])
+const selectedIds = ref([])
+const deleting = ref(false)
 const keyword = ref('')
 const uploadReport = ref(null)
 const dialogVisible = ref(false)
 const editingId = ref(null)
 const form = reactive({ page_name: '默认页面', page_url_pattern: '/', element_name: '', locator_type: 'testid', locator_value: '', description: '' })
 
+function onSelectionChange(rows) {
+  selectedIds.value = (rows || []).map((r) => r.id)
+}
+
 async function loadLocators() {
   if (!props.projectId) return
   const res = await http.get('/api/locators', { params: { project_id: props.projectId, keyword: keyword.value } })
   locators.value = res.data || []
+  selectedIds.value = []
 }
 
 async function handleUpload({ file }) {
@@ -160,10 +188,71 @@ async function saveItem() {
 }
 
 async function removeItem(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除定位元素「${row.element_name}」吗？仅删除平台库内条目，原始上传文档保持 100% 只读不变。`,
+      '确认删除',
+      { confirmButtonText: '确认删除', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
   await http.delete(`/api/locators/${row.id}`)
   ElMessage.success('已删除')
   loadLocators()
 }
+
+async function batchRemoveSelected() {
+  if (!selectedIds.value.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确定批量删除已勾选的 ${selectedIds.value.length} 条定位元素吗？仅删除平台库内条目，原始上传文档保持 100% 只读不变。`,
+      '确认批量删除',
+      { confirmButtonText: '确认批量删除', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  deleting.value = true
+  try {
+    const res = await http.post('/api/locators/batch-delete', { locator_ids: selectedIds.value })
+    ElMessage.success(res.message || `已批量删除 ${selectedIds.value.length} 条定位元素`)
+    tableRef.value?.clearSelection()
+    await loadLocators()
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function clearAllLocators() {
+  if (!props.projectId || !locators.value.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确定清空当前项目的全部库内定位元素吗？清空后您可以重新导入最新定位文档；原始上传归档文件仍保持 100% 只读不变。`,
+      '确认清空本项目定位元素',
+      { confirmButtonText: '确认清空', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  deleting.value = true
+  try {
+    const res = await http.delete('/api/locators/clear', { params: { project_id: props.projectId } })
+    ElMessage.success(res.message || '已清空当前项目定位元素')
+    tableRef.value?.clearSelection()
+    await loadLocators()
+  } finally {
+    deleting.value = false
+  }
+}
+
+watch(
+  () => props.projectId,
+  () => {
+    selectedIds.value = []
+    loadLocators()
+  }
+)
 
 onMounted(loadLocators)
 </script>

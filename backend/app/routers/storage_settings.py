@@ -95,7 +95,11 @@ def list_test_logs(db: Session = Depends(get_db), user: User = Depends(get_curre
 
 @router.get("/api/settings")
 def get_settings(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rows = db.query(SystemSetting).filter(SystemSetting.key != "jwt_secret").all()
+    rows = (
+        db.query(SystemSetting)
+        .filter(~SystemSetting.key.in_(["jwt_secret", "v39_log_retention_migrated"]))
+        .all()
+    )
     return ok_response({r.key: {"value": r.value, "description": r.description} for r in rows})
 
 
@@ -115,7 +119,7 @@ def update_settings(payload: SettingsUpdateIn, db: Session = Depends(get_db), us
         if k not in allowed_keys:
             continue
         if k == "max_log_retention":
-            val_int = max(5, min(500, int(v)))
+            val_int = max(5, min(1000, int(v)))
             v = str(val_int)
         row = db.query(SystemSetting).filter(SystemSetting.key == k).first()
         if row:

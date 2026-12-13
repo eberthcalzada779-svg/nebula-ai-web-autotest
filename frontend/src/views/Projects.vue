@@ -107,6 +107,9 @@
             <div v-if="row.health_check_path" class="mono" style="font-size: 11px; color: var(--text-muted); margin-top: 2px">
               兜底预检入口: {{ row.health_check_path }}
             </div>
+            <div class="mono" style="font-size: 11px; margin-top: 2px" :style="{ color: row.has_test_account ? 'var(--text-secondary)' : 'var(--text-muted)' }">
+              通用测试账号: {{ row.has_test_account ? `${row.test_account_user} (${row.test_account_password_masked || '***'})` : '未配置' }}
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="用例 / 定位" width="130">
@@ -127,6 +130,25 @@
         <el-form-item label="目标网址"><el-input v-model="form.base_url" placeholder="https://example.com/" /></el-form-item>
         <el-form-item label="会话校验入口">
           <el-input v-model="form.health_check_path" placeholder="选填，如 /user/index.html（仅用于批次兜底预检，门禁优先采用例关联 URL）" />
+        </el-form-item>
+        <el-form-item label="通用测试账号">
+          <el-input v-model="form.test_account_user" placeholder="选填，用于未登录/退出重登等独立匿名用例环境变量注入" />
+        </el-form-item>
+        <el-form-item label="通用测试密码">
+          <el-input
+            v-model="form.test_account_password"
+            type="password"
+            show-password
+            :disabled="form.clear_test_account"
+            :placeholder="editingHasTestAccount ? '已脱敏保存（***），留空不改；输入新密码则覆盖' : '选填，脱敏保存，严禁明文写入日志与导出脚本'"
+          />
+          <div
+            v-if="editingId && editingHasTestAccount"
+            style="display: flex; align-items: center; justify-content: space-between; width: 100%; margin-top: 4px"
+          >
+            <span class="mono" style="font-size: 11px; color: var(--text-muted)">当前已配置密码（已脱敏，留空则保留原密码）</span>
+            <el-checkbox v-model="form.clear_test_account">清除已配置测试账号</el-checkbox>
+          </div>
         </el-form-item>
         <el-form-item label="默认超时(秒)"><el-input-number v-model="form.timeout_sec" :min="5" :max="180" /></el-form-item>
         <el-form-item label="视口分辨率">
@@ -160,7 +182,19 @@ const mallCfg = reactive({
 
 const dialogVisible = ref(false)
 const editingId = ref(null)
-const form = reactive({ name: '', base_url: '', health_check_path: '', timeout_sec: 30, viewport_width: 1280, viewport_height: 720, description: '' })
+const editingHasTestAccount = ref(false)
+const form = reactive({
+  name: '',
+  base_url: '',
+  health_check_path: '',
+  test_account_user: '',
+  test_account_password: '',
+  clear_test_account: false,
+  timeout_sec: 30,
+  viewport_width: 1280,
+  viewport_height: 720,
+  description: ''
+})
 
 async function loadAll() {
   const [pRes, mRes] = await Promise.all([http.get('/api/projects'), http.get('/api/mall/sandbox/config')])
@@ -184,11 +218,34 @@ function openMall() {
 
 function openDialog(row = null) {
   editingId.value = row ? row.id : null
+  editingHasTestAccount.value = Boolean(row?.has_test_account)
   Object.assign(
     form,
     row
-      ? { name: row.name, base_url: row.base_url, health_check_path: row.health_check_path || '', timeout_sec: row.timeout_sec, viewport_width: row.viewport_width, viewport_height: row.viewport_height, description: row.description }
-      : { name: '', base_url: '', health_check_path: '', timeout_sec: 30, viewport_width: 1280, viewport_height: 720, description: '' }
+      ? {
+          name: row.name,
+          base_url: row.base_url,
+          health_check_path: row.health_check_path || '',
+          test_account_user: row.test_account_user || '',
+          test_account_password: '',
+          clear_test_account: false,
+          timeout_sec: row.timeout_sec,
+          viewport_width: row.viewport_width,
+          viewport_height: row.viewport_height,
+          description: row.description
+        }
+      : {
+          name: '',
+          base_url: '',
+          health_check_path: '',
+          test_account_user: '',
+          test_account_password: '',
+          clear_test_account: false,
+          timeout_sec: 30,
+          viewport_width: 1280,
+          viewport_height: 720,
+          description: ''
+        }
   )
   dialogVisible.value = true
 }
